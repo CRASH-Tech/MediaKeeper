@@ -62,7 +62,10 @@ func TestHDRConversion(t *testing.T) {
 		cb, cr = (b-y)/1.8814, (r-y)/1.4746
 	}
 	film := filepath.Join(dir, "red.mkv")
-	source := fmt.Sprintf("color=black:s=320x180:r=10:d=1,format=yuv420p10le,geq=lum=%d:cb=%d:cr=%d",
+	// The frames themselves say what their colours are: ffmpeg 8 goes by them,
+	// not by the options of the encoder.
+	source := fmt.Sprintf("color=black:s=320x180:r=10:d=1,format=yuv420p10le,geq=lum=%d:cb=%d:cr=%d,"+
+		"setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
 		int(64+876*y+0.5), int(512+896*cb+0.5), int(512+896*cr+0.5))
 	if out, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, "-c:v", "libx264", "-qp", "4", // x265 is not in every build
 		"-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", film).CombinedOutput(); err != nil {

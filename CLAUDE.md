@@ -131,6 +131,10 @@ GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touc
 - Real-tool tests (screenshots, stills, HLS, VOD segment timing, tags, cover
   embedding) skip when ffmpeg/ffprobe/mkvtoolnix are missing; CI installs
   them.
+- The ffmpeg differs: 4.4 on this machine, 8 on CI (`ubuntu-latest`), 9 in the
+  Docker image. Test clips say what their frames are with filters (`setparams`,
+  `setfield`), not with encoder options, which newer versions ignore or drop.
+  A test that fails on CI only: run the test binary in `ubuntu:26.04`.
 
 ## Checking the web UI and live behaviour
 

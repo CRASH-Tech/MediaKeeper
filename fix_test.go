@@ -246,7 +246,7 @@ func TestInterlacedIsConverted(t *testing.T) {
 		st, _ := os.Stat(path)
 		return &CatItem{Path: path, Size: st.Size(), ModTime: st.ModTime()}
 	}
-	interlaced := video("interlaced.mkv", "-flags", "+ilme+ildct", "-top", "1")
+	interlaced := video("interlaced.mkv", "-flags", "+ilme+ildct", "-vf", "setfield=tff")
 	progressive := video("progressive.mkv")
 
 	p := newProber()
