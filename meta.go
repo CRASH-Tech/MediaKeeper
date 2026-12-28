@@ -13,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Editing a description by hand from the web interface. The change goes
@@ -369,7 +371,7 @@ func (f *nfoFile) setSource(source, id, kind string, ids map[string]string) {
 // taken as a movie: the file is the whole series.
 func (s *Server) lookupMeta(id string, req resolveRequest) (map[string]any, error) {
 	var out bytes.Buffer
-	a, u, _, err := s.fixUnit(id, &out)
+	a, u, _, err := s.fixUnit(id, false, &out)
 	if err != nil {
 		return nil, err
 	}
@@ -409,53 +411,77 @@ func (s *Server) lookupMeta(id string, req resolveRequest) (map[string]any, erro
 }
 
 // renameMovie names a movie's files after its title and year, the way a new
-// title is filed: its own folder is renamed with everything in it, the file
-// and what is named after it follow. The change is journaled for -undo.
-func (s *Server) renameMovie(it *CatItem, title string, year int) (string, error) {
-	if fileTags.writing(it.Path) {
-		return it.Path, errors.New("the tags of the file are still being written: rename it in a minute")
-	}
+// title is filed: its own folder is renamed with everything in it, the file,
+// its versions and what is named after them follow. The change is journaled
+// for -undo. It returns where the files are now.
+func (s *Server) renameMovie(it *CatItem, title string, year int) (map[string]string, error) {
 	s.organizing.Lock()
 	defer s.organizing.Unlock()
 	var out bytes.Buffer
-	a, u, _, err := s.fixUnit(it.ID, &out)
+	a, u, _, err := s.fixUnit(it.ID, false, &out)
 	if err != nil {
-		return it.Path, err
+		return nil, err
+	}
+	if fileTags.writing(u.Files...) {
+		return nil, errTagsBeingWritten
 	}
 	a.noTags = true // they were just written
 	name := withYear(title, year)
-	base, own := a.library(u.Files)
-	dir := filepath.Join(a.category(base, moviesFolder), name)
-	plan := &Plan{}
-	f := plan.relocate(own, dir, u.Files)[0]
-	oldDir := filepath.Dir(f.Path)
-	stem := strings.TrimSuffix(filepath.Base(f.Path), filepath.Ext(f.Path))
-	item := &Item{From: u.Files[0].Path, Move: Move{f.Path, filepath.Join(dir, name+strings.ToLower(filepath.Ext(f.Path)))},
-		Sidecars: sidecarMoves(f, dir, name)}
-	if stem != name { // its description and artwork named after it go along
-		for _, suffix := range []string{".nfo", "-poster.jpg", "-backdrop.jpg", "-thumb.jpg"} {
-			if exists(filepath.Join(oldDir, stem+suffix)) {
-				item.Sidecars = append(item.Sidecars, Move{filepath.Join(oldDir, stem+suffix), filepath.Join(dir, name+suffix)})
-			}
+	dir, own := a.titleFolder(u.Files, moviesFolder, name)
+	// Another movie of that name keeps it: a rename does not make this one
+	// its version.
+	mine := map[string]bool{}
+	for _, f := range u.Files {
+		mine[f.Path] = true
+	}
+	for _, f := range a.files {
+		if _, version := givenLabel(stemOf(f.Path), name); !mine[f.Path] && filepath.Dir(f.Path) == dir && (version || stemOf(f.Path) == name) {
+			return nil, fmt.Errorf("%s is already in the library", a.rel(a.root, f.Path))
 		}
 	}
-	if item.From == item.Move.Dst && len(plan.Items) == 0 {
-		return it.Path, nil // already so named
+	plan := &Plan{}
+	files := plan.relocate(own, dir, u.Files)
+	stems, conflicts := plan.versionStems(u.Files, dir, name)
+	same := len(plan.Items) == 0
+	for i, f := range files {
+		if conflicts[i] != "" {
+			return nil, errors.New(conflicts[i])
+		}
+		stem, to := stemOf(f.Path), stems[i]
+		item := &Item{From: u.Files[i].Path, Move: Move{f.Path, filepath.Join(dir, to+strings.ToLower(filepath.Ext(f.Path)))},
+			Sidecars: sidecarMoves(f, dir, to)}
+		if item.Move.Src != item.Move.Dst {
+			same = false
+			if exists(item.Move.Dst) && !strings.EqualFold(item.Move.Src, item.Move.Dst) {
+				return nil, fmt.Errorf("%s is already in the library", a.rel(a.root, item.Move.Dst))
+			}
+		}
+		// Its description and artwork named after it go along. They are found
+		// where the file is now, which may be a folder about to be renamed.
+		if from := filepath.Join(filepath.Dir(f.Path), stem); from != filepath.Join(dir, to) {
+			now := strings.TrimSuffix(u.Files[i].Path, filepath.Ext(u.Files[i].Path))
+			for _, suffix := range []string{".nfo", "-poster.jpg", "-backdrop.jpg", "-thumb.jpg"} {
+				if exists(now + suffix) {
+					item.Sidecars = append(item.Sidecars, Move{from + suffix, filepath.Join(dir, to+suffix)})
+				}
+			}
+		}
+		plan.add(item)
 	}
-	if item.Move.Src != item.Move.Dst && exists(item.Move.Dst) {
-		return it.Path, fmt.Errorf("%s is already in the library", a.rel(a.root, item.Move.Dst))
+	if same {
+		return nil, nil // already so named
 	}
-	plan.add(item)
 	before, _ := s.lib.Catalog()
 	a.Apply(plan)
 	s.refresh()
-	if exists(item.Move.Dst) {
-		s.moved(before, map[string]string{item.From: item.Move.Dst})
+	moves := map[string]string{}
+	for _, item := range plan.Items {
+		if !item.IsDir && item.From != item.Move.Dst && exists(item.Move.Dst) {
+			moves[item.From] = item.Move.Dst
+		}
 	}
-	if err := firstFailure(out.String()); err != nil {
-		return it.Path, err
-	}
-	return item.Move.Dst, nil
+	s.moved(before, moves)
+	return moves, firstFailure(out.String())
 }
 
 // tagsFor are the tags written into a movie's file after an edit.
@@ -504,10 +530,32 @@ type tagJob struct {
 	tags *TagInfo
 }
 
-func (w *tagWriter) writing(path string) bool {
+// writing tells whether tags are being written, or about to be, into one of
+// the files: it must not be renamed then.
+func (w *tagWriter) writing(files ...*MediaFile) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.busy[path]
+	for _, f := range files {
+		if w.busy[f.Path] {
+			return true
+		}
+	}
+	return false
+}
+
+var errTagsBeingWritten = errors.New("the tags of the files are still being written: rename them in a minute")
+
+// writeKeepingDate is WriteTags that leaves the file's date alone: "recently
+// added" goes by it, and an edited description adds nothing.
+func writeKeepingDate(path string, t *TagInfo) error {
+	before, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := WriteTags(path, t); err != nil {
+		return err
+	}
+	return os.Chtimes(path, time.Time{}, before.ModTime())
 }
 
 // write writes the files one after another, so the episodes of a series
@@ -528,7 +576,7 @@ func (w *tagWriter) write(s *Server, jobs ...tagJob) bool {
 	}
 	go func() {
 		for _, j := range mine {
-			if err := WriteTags(j.path, j.tags); err != nil && !errors.Is(err, errNoTagTool) {
+			if err := writeKeepingDate(j.path, j.tags); err != nil && !errors.Is(err, errNoTagTool) {
 				s.log("tags of %s: %v", filepath.Base(j.path), err)
 			} else if err == nil {
 				s.log("tags written into %s", filepath.Base(j.path))
@@ -556,6 +604,9 @@ func (s *Server) metaAPI(w http.ResponseWriter, r *http.Request, id, part string
 		return
 	}
 	it := cat.items[id]
+	if it != nil {
+		it = it.main()
+	}
 	switch {
 	case cat.shows[id] != nil:
 		s.showMetaAPI(w, r, cat.shows[id], part)
@@ -602,11 +653,29 @@ func (s *Server) metaAPI(w http.ResponseWriter, r *http.Request, id, part string
 			return
 		}
 		s.organizing.Lock()
-		m.apply(&nfo.root)
-		if m.Source != "" {
-			nfo.setSource(m.Source, m.SourceID, m.SourceKind, m.IDs)
+		change := func(f *nfoFile) {
+			m.apply(&f.root)
+			if m.Source != "" {
+				f.setSource(m.Source, m.SourceID, m.SourceKind, m.IDs)
+			}
 		}
+		change(nfo)
 		err := nfo.write()
+		for _, v := range it.all() { // the versions are the same movie
+			path := nfoPathFor(v, v.Root)
+			if path == nfo.path || err != nil {
+				continue
+			}
+			var other *nfoFile
+			if other, err = readNFOFile(path, "movie"); err == nil {
+				if other.created {
+					other.root, other.before, other.after = nfo.root, nfo.before, nfo.after
+				} else {
+					change(other)
+				}
+				err = other.write()
+			}
+		}
 		s.organizing.Unlock()
 		if err != nil {
 			apiError(w, http.StatusInternalServerError, err)
@@ -618,24 +687,29 @@ func (s *Server) metaAPI(w http.ResponseWriter, r *http.Request, id, part string
 			if url == "" {
 				continue
 			}
-			if err := DownloadFile(url, artPath(it, it.Root, kind)); err != nil {
-				problems = append(problems, fmt.Sprintf("the %s could not be downloaded: %v", kind, err))
+			for _, dst := range artPaths(it, kind) {
+				if err := DownloadFile(url, dst); err != nil {
+					problems = append(problems, fmt.Sprintf("the %s could not be downloaded: %v", kind, err))
+				}
 			}
 		}
 		s.refresh()
 		s.log("description of %q edited by hand", m.Title)
 		// Renamed first, so that the tags are written into the file where it
 		// ends up.
+		renamed := map[string]string{}
 		if m.Rename {
-			if path, err := s.renameMovie(it, m.Title, m.Year); err != nil {
-				problems = append(problems, err.Error())
-			} else {
-				moved := *it
-				moved.Path = path
-				it = &moved
+			for _, v := range append(it.elsewhere(), it) {
+				moves, err := s.renameMovie(v, m.Title, m.Year)
+				if err != nil {
+					problems = append(problems, err.Error())
+				}
+				for from, to := range moves {
+					renamed[from] = to
+				}
 			}
 		}
-		tags := s.retag(it, &nfo.root, "")
+		tags := s.retag(it, renamed, &nfo.root, "")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": tags, "problems": problems})
 	case (part == "poster" || part == "backdrop") && r.Method == http.MethodPost:
 		dst := artPath(it, it.Root, part)
@@ -643,30 +717,71 @@ func (s *Server) metaAPI(w http.ResponseWriter, r *http.Request, id, part string
 			apiError(w, http.StatusBadRequest, err)
 			return
 		}
+		if data, err := os.ReadFile(dst); err == nil {
+			for _, other := range artPaths(it, part) {
+				if other != dst {
+					os.WriteFile(other, data, 0o644)
+				}
+			}
+		}
 		s.refresh()
 		cover := ""
 		if part == "poster" {
 			cover = dst
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": cover != "" && s.retag(it, &nfo.root, cover)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": cover != "" && s.retag(it, nil, &nfo.root, cover)})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
-// retag writes the description into the file's tags in the background and
-// tells whether it started (not with -no-tags, not twice at once).
-func (s *Server) retag(it *CatItem, n *xmlNode, cover string) bool {
+// retag writes the description into the tags of the movie's files in the
+// background and tells whether it started (not with -no-tags, not twice at
+// once). renamed says where files were moved to since it was looked up.
+func (s *Server) retag(it *CatItem, renamed map[string]string, n *xmlNode, cover string) bool {
 	if s.tagsOff() {
 		return false
 	}
-	if cover == "" {
-		cover = artPath(it, it.Root, "poster")
-		if !exists(cover) {
-			cover = ""
+	var jobs []tagJob
+	for _, v := range it.all() {
+		now := *v
+		now.Path = firstNonEmpty(renamed[v.Path], v.Path)
+		art := cover
+		if art == "" {
+			if art = artPath(&now, now.Root, "poster"); !exists(art) {
+				art = ""
+			}
+		}
+		jobs = append(jobs, tagJob{now.Path, tagsFor(metaFromNFO(n), n, art)})
+	}
+	return fileTags.write(s, jobs...)
+}
+
+// artPaths are the places of a movie's poster or backdrop: one, unless its
+// versions lie in several folders.
+func artPaths(it *CatItem, kind string) []string {
+	var out []string
+	for _, v := range it.all() {
+		if p := artPath(v, v.Root, kind); !slices.Contains(out, p) {
+			out = append(out, p)
 		}
 	}
-	return fileTags.write(s, tagJob{it.Path, tagsFor(metaFromNFO(n), n, cover)})
+	return out
+}
+
+// copyNFO carries an edit over to the .nfo of another version: change is
+// made to its own, or it gets a copy of from if it has none.
+func copyNFO(from *nfoFile, path string, change func(*xmlNode)) error {
+	f, err := readNFOFile(path, from.root.XMLName.Local)
+	if err != nil {
+		return err
+	}
+	if f.created {
+		f.root, f.before, f.after = from.root, from.before, from.after
+	} else {
+		change(&f.root)
+	}
+	return f.write()
 }
 
 // saveUploadedImage stores an uploaded JPEG as it is, and a PNG converted to

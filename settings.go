@@ -73,6 +73,7 @@ func mergeConfig(base, over Config) Config {
 	str(&b.Name, o.Name)
 	str(&b.Database, o.Database)
 	str(&b.Cache, o.Cache)
+	str(&b.Temp, o.Temp)
 	str(&b.HWAccel, o.HWAccel)
 	if o.Port != 0 {
 		b.Port = o.Port
@@ -290,6 +291,33 @@ func existingRoots(roots []Root, log func(string, ...any)) []Root {
 	return out
 }
 
+// rootsBack puts library folders into use that were not there before: a disk
+// mounted after the server started. (One that goes missing while it runs is
+// passed over by the scans, and needs nothing when it returns.)
+func (s *Server) rootsBack() {
+	s.changing.Lock()
+	defer s.changing.Unlock()
+	cfg, have := s.config(), map[string]bool{}
+	for _, r := range s.libRoots() {
+		have[r.Path] = true
+	}
+	var roots []Root // in the order of the settings
+	added := false
+	for _, r := range cfg.Libraries {
+		st, err := os.Stat(r.Path)
+		if there := err == nil && st.IsDir(); there && !have[r.Path] {
+			s.log("library folder %s is there now", r.Path)
+			added = true
+		} else if !there && !have[r.Path] {
+			continue
+		}
+		roots = append(roots, r)
+	}
+	if added {
+		s.setRoots(roots, cfg.Server.Cache)
+	}
+}
+
 // resolveCache is the folder of generated images for a setting: a path
 // (relative to the database's folder), else .cache in the first library
 // folder, else "cache" next to the database.
@@ -304,6 +332,20 @@ func (s *Server) resolveCache(setting string, roots []Root) string {
 	}
 	return filepath.Join(s.live.dataDir, "cache")
 }
+
+// resolveTemp is the folder of converted video for a setting: a path
+// (relative to the database's folder), else the system's temporary folder.
+func (s *Server) resolveTemp(setting string) string {
+	switch {
+	case setting == "":
+		return os.TempDir()
+	case filepath.IsAbs(expandHome(setting)):
+		return expandHome(setting)
+	}
+	return filepath.Join(s.live.dataDir, setting)
+}
+
+func (s *Server) tempRoot() string { return s.resolveTemp(s.config().Server.Temp) }
 
 // applySettings puts saved settings into force, except those a flag or a
 // variable sets. It says what takes a restart.
@@ -329,6 +371,8 @@ func (s *Server) applySettings(saved Config) (restart []string) {
 	take("server.guests", func() { cfg.Server.Guests = saved.Server.Guests })
 	take("server.no_tags", func() { cfg.Server.NoTags = saved.Server.NoTags })
 	take("server.cache", func() { cfg.Server.Cache = saved.Server.Cache })
+	oldTemp := s.resolveTemp(cfg.Server.Temp)
+	take("server.temp", func() { cfg.Server.Temp = saved.Server.Temp })
 	oldCard := cfg.Server.HWAccel
 	take("server.hwaccel", func() { cfg.Server.HWAccel = saved.Server.HWAccel })
 	s.live.cfg = cfg
@@ -341,6 +385,9 @@ func (s *Server) applySettings(saved Config) (restart []string) {
 	s.setRoots(roots, cfg.Server.Cache)
 	if s.dlna != nil {
 		s.dlna.setName(cfg.Server.Name)
+	}
+	if s.tempRoot() != oldTemp {
+		s.sweepStreams()
 	}
 	if cfg.Server.HWAccel != oldCard {
 		card := detectHW(s.ffmpeg, cfg.Server.HWAccel, s.log)
@@ -417,7 +464,7 @@ func (s *Server) settingsView() map[string]any {
 		"libraries": roots,
 		"name":      c.Server.Name, "port": c.Server.Port, "dlna": c.Server.DLNA == nil || *c.Server.DLNA,
 		"guests": c.Server.Guests == nil || *c.Server.Guests, "tags": !c.Server.NoTags,
-		"cache": c.Server.Cache, "cacheDir": s.cacheRoot(), "hwaccel": c.Server.HWAccel, "hwInUse": hw,
+		"cache": c.Server.Cache, "cacheDir": s.cacheRoot(), "temp": c.Server.Temp, "tempDir": s.tempRoot(), "hwaccel": c.Server.HWAccel, "hwInUse": hw,
 		"locked": locked, "database": s.auth.Path(), "container": inContainer(), "configDir": filepath.Dir(configPath()),
 	}
 }
@@ -442,6 +489,7 @@ type settingsChange struct {
 	Guests       *bool    `json:"guests"`
 	Tags         *bool    `json:"tags"`
 	Cache        *string  `json:"cache"`
+	Temp         *string  `json:"temp"`
 	HWAccel      *string  `json:"hwaccel"`
 	Database     *string  `json:"database"` // where to move the database: kept in config.yaml, not in it
 }
@@ -487,6 +535,9 @@ func (ch settingsChange) fields() []string {
 	}
 	if ch.Cache != nil {
 		out = append(out, "cache "+*ch.Cache)
+	}
+	if ch.Temp != nil {
+		out = append(out, "folder of converted video "+*ch.Temp)
 	}
 	if ch.HWAccel != nil {
 		out = append(out, "hardware conversion "+*ch.HWAccel)
@@ -573,6 +624,7 @@ func (ch settingsChange) apply(c Config) (Config, error) {
 		c.Server.NoTags = !*ch.Tags
 	}
 	set(&c.Server.Cache, ch.Cache)
+	set(&c.Server.Temp, ch.Temp)
 	if ch.HWAccel != nil {
 		v := strings.ToLower(strings.TrimSpace(*ch.HWAccel))
 		method, _, _ := strings.Cut(v, ":")
@@ -628,6 +680,13 @@ func (s *Server) changeSettings(ch settingsChange) ([]string, error) {
 			return nil, err
 		}
 	}
+	// Nor is a folder accepted that video cannot be written to: every
+	// conversion would fail.
+	if ch.Temp != nil && changed.Server.Temp != "" {
+		if err := canWriteTo(s.resolveTemp(changed.Server.Temp)); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.auth.SaveSettings(changed); err != nil {
 		return nil, err
 	}
@@ -639,6 +698,20 @@ func (s *Server) changeSettings(ch settingsChange) ([]string, error) {
 		}
 	}
 	return restart, nil
+}
+
+// canWriteTo checks that files can be made in a folder, making it if need be.
+func canWriteTo(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("the folder %s cannot be made: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".mediakeeper-write-test-*")
+	if err != nil {
+		return fmt.Errorf("the folder %s cannot be written to: %w", dir, err)
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return nil
 }
 
 // newDatabasePath checks a place to move the database to: "" when it is
@@ -848,7 +921,7 @@ func (s *Server) setupAPI(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusBadRequest, err)
 			return
 		}
-		u, token, err := s.login(r, req.User, req.Password, "web")
+		u, token, err := s.login(r, req.User, req.Password, browserName(r.UserAgent()))
 		if err != nil {
 			apiError(w, http.StatusInternalServerError, err)
 			return

@@ -21,7 +21,7 @@ type CatItem struct {
 	Root      string // that library folder
 	Size      int64
 	ModTime   time.Time
-	Subs      []string // .srt files next to the video
+	Subs      []string // text subtitle files next to the video: .srt first, then .ass, .ssa, .vtt
 
 	Title, OriginalTitle, LocalTitle string
 	Year                             int
@@ -35,10 +35,21 @@ type CatItem struct {
 	IMDb, TMDB                       string
 	Poster, Backdrop, Thumb          string // image files
 
+	// Several files of one title (see versions.go): Versions are all of them
+	// on the main one, itself first (nil if it is alone); Main is the main
+	// one on the others, which only it lists.
+	Versions []*CatItem
+	Main     *CatItem
+	Label    string // what tells the version from the others, "" if its name does not say
+
+	guess     Guess
+	described bool // has an .nfo of its own
+
 	// Episodes only.
 	Show                *CatShow
 	Season              *CatSeason
 	Episode, EpisodeEnd int
+	numbered            bool // the number is known
 }
 
 const kindEpisode = "episode"
@@ -74,6 +85,8 @@ type Catalog struct {
 	items   map[string]*CatItem
 	shows   map[string]*CatShow
 	seasons map[string]*CatSeason
+	gone    map[string]error        // library folders that could not be read
+	files   map[string][]*MediaFile // by library folder: what the scan found, for the DLNA tree
 }
 
 // catalogID makes the identifiers Jellyfin clients expect: they parse them
@@ -103,16 +116,18 @@ func nfoID(info *nfoInfo, kind string) string {
 
 // buildCatalog scans the library folders. Titles, plots and artwork come
 // from the .nfo and image files MediaKeeper writes; a video without them is
-// listed under the name guessed from its file name.
-func buildCatalog(roots []Root) (*Catalog, error) {
-	cat := &Catalog{items: map[string]*CatItem{}, shows: map[string]*CatShow{}, seasons: map[string]*CatSeason{}}
+// listed under the name guessed from its file name. A folder that cannot be
+// read (a disk gone) does not keep the others from showing.
+func buildCatalog(roots []Root) *Catalog {
+	cat := &Catalog{items: map[string]*CatItem{}, shows: map[string]*CatShow{}, seasons: map[string]*CatSeason{}, gone: map[string]error{}, files: map[string][]*MediaFile{}}
 	for i, r := range roots {
 		if err := cat.add(r, rootKey(roots, i)); err != nil {
-			return nil, err
+			cat.gone[r.Path] = err
 		}
 	}
+	cat.groupVersions()
 	cat.sort()
-	return cat, nil
+	return cat
 }
 
 // add puts the videos of one library folder into the catalogue. key tells
@@ -123,6 +138,7 @@ func (cat *Catalog) add(r Root, key string) error {
 	if err != nil {
 		return err
 	}
+	cat.files[root] = files
 	for _, f := range files {
 		st, err := os.Stat(f.Path)
 		if err != nil {
@@ -131,19 +147,20 @@ func (cat *Catalog) add(r Root, key string) error {
 		dir := filepath.Dir(f.Path)
 		stem := strings.TrimSuffix(filepath.Base(f.Path), filepath.Ext(f.Path))
 		it := &CatItem{Path: f.Path, Rel: f.Rel, Root: root, Size: st.Size(), ModTime: st.ModTime(),
-			Title: f.Guess.Title, Year: f.Guess.Year}
+			Title: f.Guess.Title, Year: f.Guess.Year, guess: f.Guess}
 		for _, sc := range f.Sidecars {
-			if strings.EqualFold(filepath.Ext(sc), ".srt") {
+			if subtitleOrder(sc) > 0 {
 				it.Subs = append(it.Subs, sc)
 			}
 		}
+		sort.SliceStable(it.Subs, func(a, b int) bool { return subtitleOrder(it.Subs[a]) < subtitleOrder(it.Subs[b]) })
 		info := readNFO(filepath.Join(dir, stem+".nfo"))
 		isEpisode := f.Guess.IsSeries
 		if info != nil {
-			isEpisode = info.XMLName.Local == "episodedetails"
+			isEpisode, it.described = info.XMLName.Local == "episodedetails", true
 			it.Plot, it.Tagline, it.MPAA, it.Genres = info.Plot, info.Tagline, info.MPAA, info.Genres
 			it.Collection = info.collection()
-			it.Rating, it.Runtime, it.Date = info.Rating, info.Runtime, info.Premiered+info.Aired
+			it.Rating, it.Runtime, it.Date = info.Rating, info.Runtime, info.date()
 			it.OriginalTitle, it.LocalTitle = info.Original, info.Localized
 			it.Countries, it.Studios, it.Directors, it.Writers, it.Cast = info.Countries, info.Studios, info.Directors, info.Writers, info.cast()
 			it.IMDb, it.TMDB = nfoID(info, "imdb"), nfoID(info, "tmdb")
@@ -222,9 +239,10 @@ func (cat *Catalog) add(r Root, key string) error {
 		seasonNo := f.Guess.Season
 		if len(f.Guess.Episodes) > 0 {
 			it.Episode, it.EpisodeEnd = f.Guess.Episodes[0], f.Guess.Episodes[len(f.Guess.Episodes)-1]
+			it.numbered = true
 		}
 		if info != nil && info.XMLName.Local == "episodedetails" && info.Episode > 0 {
-			seasonNo, it.Episode = info.Season, info.Episode
+			seasonNo, it.Episode, it.numbered = info.Season, info.Episode, true
 			it.EpisodeEnd = max(it.EpisodeEnd, it.Episode)
 		}
 		seasonID := catalogID("season", fmt.Sprintf("%s/%d", showKey, seasonNo))
@@ -282,53 +300,71 @@ func (s *CatShow) Episodes() []*CatItem {
 // Library keeps the catalogue of a directory current: it is rescanned when
 // the last scan is old, so new files show up without a restart.
 type Library struct {
-	roots  []Root
 	prober *prober
 	log    func(string, ...any) // told what appears in the library and what is gone
+	marks  *Auth                // told which videos are versions of one title
 
-	mu      sync.Mutex
-	cat     *Catalog
-	scanned time.Time
+	mu    sync.Mutex
+	roots []Root
+	scan  rescanned[*Catalog]
 }
 
 const catalogRescanAfter = 30 * time.Second
 
-func NewLibrary(roots []Root, p *prober) *Library { return &Library{roots: roots, prober: p} }
+func NewLibrary(roots []Root, p *prober) *Library {
+	return &Library{roots: roots, prober: p, scan: rescanned[*Catalog]{after: catalogRescanAfter}}
+}
 
 func (l *Library) Catalog() (*Catalog, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.cat != nil && time.Since(l.scanned) < catalogRescanAfter {
-		return l.cat, nil
-	}
-	cat, err := buildCatalog(l.roots)
-	if err != nil {
-		if l.cat != nil {
-			return l.cat, nil // keep serving what is known
+	return l.scan.get(func() *Catalog {
+		l.mu.Lock()
+		roots := l.roots
+		l.mu.Unlock()
+		return buildCatalog(roots)
+	}, l.scanned), nil
+}
+
+// scanned looks at a new catalogue before it takes the place of the old one
+// (nil at first).
+func (l *Library) scanned(old, cat *Catalog) {
+	if l.log != nil {
+		for path, err := range cat.gone {
+			if old == nil || old.gone[path] == nil {
+				l.log("library folder %s cannot be read: %v", path, err)
+			}
 		}
-		return nil, err
 	}
 	for _, it := range cat.items {
 		l.prober.request(it.Path, it.Size, it.ModTime)
 	}
-	catalogChanges(l.cat, cat, l.log)
-	l.cat, l.scanned = cat, time.Now()
-	return cat, nil
+	if l.marks != nil {
+		l.marks.setVersions(cat.versionGroups())
+	}
+	catalogChanges(old, cat, l.log)
+}
+
+// Files are the videos of a library folder as the last scan found them.
+func (l *Library) Files(r Root) ([]*MediaFile, error) {
+	cat, err := l.Catalog()
+	if err != nil {
+		return nil, err
+	}
+	if err := cat.gone[r.Path]; err != nil {
+		return nil, err
+	}
+	return cat.files[r.Path], nil
 }
 
 // setRoots changes the folders of the library; the next request rescans.
 func (l *Library) setRoots(roots []Root) {
 	l.mu.Lock()
-	l.roots, l.scanned = roots, time.Time{}
+	l.roots = roots
 	l.mu.Unlock()
+	l.scan.invalidate()
 }
 
 // Invalidate makes the next request rescan: files have just been added.
-func (l *Library) Invalidate() {
-	l.mu.Lock()
-	l.scanned = time.Time{}
-	l.mu.Unlock()
-}
+func (l *Library) Invalidate() { l.scan.invalidate() }
 
 // Duration of a video: measured by ffprobe, or the runtime from the .nfo.
 func (l *Library) Duration(it *CatItem) time.Duration {

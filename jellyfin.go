@@ -419,7 +419,7 @@ func jfBuildRoutes() {
 		jfR("DELETE", "/Users/{user}/FavoriteItems/{id}", func(c *jfContext) { c.mark(func(p *Progress) { p.Favorite = false }) }),
 		jfR("POST", "/UserFavoriteItems/{id}", func(c *jfContext) { c.mark(func(p *Progress) { p.Favorite = true }) }),
 		jfR("DELETE", "/UserFavoriteItems/{id}", func(c *jfContext) { c.mark(func(p *Progress) { p.Favorite = false }) }),
-		jfR("GET", "/UserItems/{id}/UserData", func(c *jfContext) { c.mark(func(*Progress) {}) }),
+		jfR("GET", "/UserItems/{id}/UserData", (*jfContext).itemUserData),
 
 		// Things this server does not have; clients ask anyway.
 		jfR("GET", "/Items/{id}/Similar", empty),
@@ -570,6 +570,9 @@ func (c *jfContext) authenticate() {
 	var req struct{ Username, Pw, Password string }
 	c.body(&req)
 	device := firstNonEmpty(jfClient(c.r, "Device"), "Jellyfin client")
+	if app := jfClient(c.r, "Client"); app != "" && !strings.Contains(device, app) {
+		device = app + " on " + device
+	}
 	u, token, err := c.s.login(c.r, req.Username, firstNonEmpty(req.Pw, req.Password), device)
 	if err != nil {
 		status := http.StatusUnauthorized
@@ -715,6 +718,9 @@ func jfGenres(genres []string) ([]string, []map[string]string) {
 // the media sources, which lists leave out.
 func (c *jfContext) dto(e jfEntry, full bool) map[string]any {
 	s := c.s
+	if e.item != nil {
+		e.item = e.item.main() // a version is shown as its title
+	}
 	d := map[string]any{
 		"Name": e.name(), "ServerId": s.auth.ServerID, "Id": e.id(), "Type": e.typ(),
 		"SortName": strings.ToLower(e.name()), "IsFolder": e.item == nil, "LocationType": "FileSystem",
@@ -810,9 +816,12 @@ func (c *jfContext) dto(e jfEntry, full bool) map[string]any {
 				d["PrimaryImageAspectRatio"] = 1.7777777777777777
 			}
 		}
+		if n := len(it.Versions); n > 1 {
+			d["MediaSourceCount"] = n
+		}
 		if full {
-			source := c.mediaSource(it)
-			d["MediaSources"], d["MediaStreams"] = []any{source}, source["MediaStreams"]
+			sources := c.mediaSources(it)
+			d["MediaSources"], d["MediaStreams"] = sources, sources[0]["MediaStreams"]
 		}
 	case e.show != nil:
 		show := e.show
@@ -843,6 +852,28 @@ func (c *jfContext) dto(e jfEntry, full bool) map[string]any {
 
 var jfTextSubtitles = map[string]bool{"subrip": true, "srt": true, "ass": true, "ssa": true, "webvtt": true, "mov_text": true}
 
+// mediaSources are the versions of a title, the main one first, named for
+// the choice an app offers.
+func (c *jfContext) mediaSources(it *CatItem) []map[string]any {
+	all := it.all()
+	out := make([]map[string]any, len(all))
+	for i, v := range all {
+		out[i] = c.mediaSource(v)
+	}
+	if len(all) > 1 {
+		for i, label := range c.s.versionLabels(it) {
+			out[i]["Name"] = label
+		}
+	}
+	return out
+}
+
+// video is the file an address means: apps name the title and, apart from
+// it, the version (media source) the user chose.
+func (c *jfContext) video(it *CatItem) *CatItem {
+	return it.version(jfID(firstNonEmpty(c.arg["source"], c.q["mediasourceid"])))
+}
+
 // mediaSource tells a client what is inside the file, so that it can
 // decide to play it directly; this server offers nothing else.
 func (c *jfContext) mediaSource(it *CatItem) map[string]any {
@@ -871,12 +902,13 @@ func (c *jfContext) mediaSource(it *CatItem) map[string]any {
 		case "video":
 			m["Type"], m["Width"], m["Height"] = "Video", st.Width, st.Height
 			m["VideoRange"], m["VideoRangeType"] = "SDR", "SDR"
+			if kind := st.HDR(); kind != "" {
+				m["VideoRange"], m["VideoRangeType"] = "HDR", kind
+				m["ColorTransfer"], m["ColorPrimaries"], m["ColorSpace"] = st.Transfer, st.Primaries, st.Space
+			}
 			m["IsAVC"], m["IsAnamorphic"], m["IsInterlaced"] = st.Codec == "h264", false, st.Interlaced()
 			m["PixelFormat"], m["AspectRatio"], m["RefFrames"] = st.PixelFormat, st.AspectRatio, st.Refs
-			m["BitDepth"] = max(st.BitDepth, 8)
-			if strings.Contains(st.PixelFormat, "10") {
-				m["BitDepth"] = 10
-			}
+			m["BitDepth"] = st.bits()
 			if st.FrameRate > 0 {
 				m["AverageFrameRate"], m["RealFrameRate"], m["ReferenceFrameRate"] = st.FrameRate, st.FrameRate, st.FrameRate
 			}
@@ -905,7 +937,7 @@ func (c *jfContext) mediaSource(it *CatItem) map[string]any {
 			"IsInterlaced": false, "IsHearingImpaired": false, "IsExternal": true, "IsTextSubtitleStream": true,
 			"SupportsExternalStream": true, "VideoRange": "Unknown", "VideoRangeType": "Unknown",
 			"AudioSpatialFormat": "None", "Level": 0, "DeliveryMethod": "External",
-			"DisplayTitle": "External " + strings.TrimSuffix(filepath.Base(sub), ".srt"), "Path": filepath.Base(sub),
+			"DisplayTitle": "External " + strings.TrimSuffix(filepath.Base(sub), filepath.Ext(sub)), "Path": filepath.Base(sub),
 			"DeliveryUrl": fmt.Sprintf("/Videos/%s/%s/Subtitles/%d/0/Stream.srt?api_key=%s", it.ID, it.ID, index, token),
 		})
 	}
@@ -1106,7 +1138,7 @@ func (c *jfContext) latest() {
 func (c *jfContext) resume() {
 	var list []jfEntry
 	for _, it := range c.cat.items {
-		if c.s.auth.Progress(c.u.ID, it.ID).Position > 0 {
+		if it.Main == nil && c.s.auth.Progress(c.u.ID, it.ID).Position > 0 {
 			list = append(list, jfEntry{item: it})
 		}
 	}
@@ -1193,12 +1225,12 @@ func (c *jfContext) stream() {
 		}
 		return
 	}
-	u := c.playUser(e.item.ID)
+	u := c.playUser(e.item)
 	if u == nil {
 		http.Error(c.w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	c.s.serveVideo(c.w, c.r, e.item, u.Name)
+	c.s.serveVideo(c.w, c.r, c.video(e.item), u.Name)
 }
 
 func (c *jfContext) subtitle() {
@@ -1209,7 +1241,8 @@ func (c *jfContext) subtitle() {
 		}
 		return
 	}
-	// A track inside the file is named by its index; the .srt files next to
+	e.item = c.video(e.item)
+	// A track inside the file is named by its index; the files next to
 	// it are numbered after those.
 	first := 0
 	for _, st := range c.s.lib.Probe(e.item).Streams {
@@ -1237,13 +1270,19 @@ func (c *jfContext) subtitle() {
 func (c *jfContext) playing() {
 	var req struct {
 		ItemId        string
+		MediaSourceId string
 		PositionTicks int64
 	}
 	c.body(&req)
 	if it := c.cat.items[jfID(req.ItemId)]; it != nil {
+		it = it.version(jfID(req.MediaSourceId)) // its length counts
 		position := time.Duration(req.PositionTicks * 100).Seconds()
 		stopped := strings.HasSuffix(strings.ToLower(c.r.URL.Path), "/stopped")
-		if position > 0 || stopped {
+		if position <= 0 && stopped {
+			// Some apps stop without saying where: what is known stays.
+			p := c.s.auth.Progress(c.u.ID, it.ID)
+			c.s.watched(c.u, it, p, p, p.Position, c.s.lib.Duration(it).Seconds(), true)
+		} else if position > 0 {
 			before := c.s.auth.Progress(c.u.ID, it.ID)
 			after := c.s.auth.Watch(c.u.ID, viewing(it), position, c.s.lib.Duration(it).Seconds())
 			c.s.watched(c.u, it, before, after, position, c.s.lib.Duration(it).Seconds(), stopped)
@@ -1252,6 +1291,13 @@ func (c *jfContext) playing() {
 		}
 	}
 	c.noContent()
+}
+
+// itemUserData is what the user did with a title.
+func (c *jfContext) itemUserData() {
+	if e, ok := c.entry(); ok {
+		c.json(c.userData(e))
+	}
 }
 
 // mark changes the watched or favourite state and answers with the result.

@@ -123,6 +123,10 @@ const icons = {
   pause: '<svg viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor" stroke="none"/></svg>',
   sound: '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></svg>',
   muted: '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>',
+  back10: '<svg viewBox="0 0 24 24"><path d="M12 4.5a8 8 0 1 1-7.6 5.5M12 1.5l-3.5 3 3.5 3"/><text x="12" y="15.6" font-size="8.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text></svg>',
+  forward10: '<svg viewBox="0 0 24 24"><path d="M12 4.5a8 8 0 1 0 7.6 5.5M12 1.5l3.5 3-3.5 3"/><text x="12" y="15.6" font-size="8.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">10</text></svg>',
+  next: '<svg viewBox="0 0 24 24"><path d="M6 5.5v13l9.5-6.5z" fill="currentColor" stroke="none"/><path d="M18 6v12"/></svg>',
+  link: '<svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1.2 1.2M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2"/></svg>',
   pip: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="12" y="11.5" width="7" height="5.5" rx="1" fill="currentColor"/></svg>',
 };
 const icon = name => h("span", { class: "icon", innerHTML: icons[name] });
@@ -483,23 +487,60 @@ async function toggleWatched(item) {
 // A quiet button in the corner of the title: rarely needed, only for administrators.
 const fixButton = x => me.admin && h("button", { class: "edit", title: "Edit the description, the artwork, or what this really is", onclick: () => openEdit(x) }, "✎ Edit");
 
+// A title may have several files: 1080p and 4K, a director's cut. The one
+// chosen last is remembered here, in this browser: what suits the television
+// does not suit the phone.
+const readVersions = () => {
+  try { return JSON.parse(localStorage.getItem("mk_versions")) || {}; } catch { return {}; }
+};
+const chosenVersion = item => (item.versions && readVersions()[item.id]) || item.id;
+function chooseVersion(item, id) {
+  const { [item.id]: _, ...all } = readVersions();
+  if (id !== item.id) all[item.id] = id;
+  const kept = Object.fromEntries(Object.entries(all).slice(-300)); // not without end
+  try { localStorage.setItem("mk_versions", JSON.stringify(kept)); } catch { /* private mode */ }
+}
+// versionInfo is the description of the version chosen; one that is gone
+// from the library gives way to the title's main file.
+async function versionInfo(item) {
+  const id = chosenVersion(item);
+  try { return await api("item/" + id); } catch (err) {
+    if (id === item.id) throw err;
+    chooseVersion(item, item.id);
+    return api("item/" + item.id);
+  }
+}
+const versionSelect = (info, onchoose) => Array.isArray(info.versions) && h("select", {
+  class: "version", "aria-label": "Version", onchange: e => onchoose(e.target.value),
+}, info.versions.map(v => h("option", { value: v.id, selected: v.id === info.id }, v.label)));
+
 function renderMovie(id) {
   const m = library.movies.find(x => x.id === id);
   if (!m) return shell("movies", h("div", { class: "empty" }, "This movie is not in the library any more."));
   const file = h("dd", {}, "…");
+  const versions = h("span", { class: "versions hidden" });
+  const download = h("a", { class: "button", href: `/api/stream/${chosenVersion(m)}`, download: "" }, "Download the file");
   shell("movies",
     hero(m, h("div", { class: "actions" },
       h("button", { class: "primary", onclick: () => play(m) }, icon("play"), playLabel(m)),
+      versions,
       m.position > 0 && h("button", { onclick: () => play(m, 0) }, "From the beginning"),
       !me.guest && h("button", { onclick: () => toggleWatched(m) }, m.played ? "Mark as not watched" : "Mark as watched"),
-      h("a", { class: "button", href: `/api/stream/${m.id}`, download: "" }, "Download the file"))),
+      download,
+      h("button", { onclick: () => openLinks(m) }, icon("link"), "Links"))),
     screenshots(m.id),
     h("div", { class: "details glass" }, details(m, [["File", file]])));
   // What is inside the file comes with a separate request.
-  api("item/" + id).then(info => {
+  const describe = () => versionInfo(m).then(info => {
+    if (info.versions) {
+      fill(versions, versionSelect(info, v => { chooseVersion(m, v); describe(); }));
+      versions.classList.remove("hidden");
+    }
+    download.href = `/api/stream/${info.id}`;
     const audio = (info.audio || []).map(a => [a.language, a.codec, a.channels && a.channels + "ch"].filter(Boolean).join(" ")).join(", ");
     file.replaceChildren([info.file, bytes(info.size), info.video, audio && "audio: " + audio].filter(Boolean).join(" · "));
   }).catch(() => file.replaceChildren("—"));
+  describe();
 }
 
 let openSeason = {}; // show id -> the season tab that is open
@@ -563,8 +604,9 @@ function renderShow(id) {
         e.played && h("span", { class: "seen", title: "Watched" }, "✓"), progressBar(e)),
       h("div", { class: "body" },
         h("div", { class: "name" }, `${e.episode}${e.episodeEnd > e.episode ? "–" + e.episodeEnd : ""}. ${e.title}`),
-        h("div", { class: "dim" }, [e.date, minutes(e.duration)].filter(Boolean).join(" · ")),
+        h("div", { class: "dim" }, [e.date, minutes(e.duration), e.versions && `${e.versions} versions`].filter(Boolean).join(" · ")),
         h("div", { class: "plot" }, e.plot)),
+      h("button", { class: "small", title: "Links for other players", "aria-label": "Links for other players", onclick: ev => { ev.stopPropagation(); openLinks(e); } }, icon("link")),
       !me.guest && h("button", { class: "small", onclick: ev => { ev.stopPropagation(); toggleWatched(e); } }, e.played ? "Unwatch" : "Watched"))),
     h("div", { class: "details glass" }, details(show)));
 }
@@ -654,7 +696,8 @@ function mineRow(x) {
 async function renderMine(tab) {
   const titles = [...library.movies, ...library.shows.map(asShow)];
   const showLast = s => Math.max(0, ...episodesOf(s).map(e => e.lastPlayed || 0));
-  const tabs = [["continue", "Continue"], ["watchlist", "Watchlist"], ["history", "History"], ["rated", "Rated"], ["favorites", "Favorites"]];
+  const tabs = [["continue", "Continue"], ["watchlist", "Watchlist"], ["history", "History"], ["rated", "Rated"], ["favorites", "Favorites"],
+    me && !me.guest && ["devices", "Devices"]].filter(Boolean);
   const bar = h("div", { class: "tabs" }, tabs.map(([id, label]) => h("button", { class: id === tab ? "active" : "", onclick: () => { location.hash = "#mine/" + id; } }, label)));
   let content;
   switch (tab) {
@@ -672,6 +715,9 @@ async function renderMine(tab) {
     case "history":
       content = historyList();
       break;
+    case "devices":
+      content = deviceList();
+      break;
     default: {
       const going = titles.filter(x => mineTags(x).includes("In progress"))
         .sort((a, b) => (isShow(b) ? showLast(b) : b.lastPlayed || 0) - (isShow(a) ? showLast(a) : a.lastPlayed || 0));
@@ -679,6 +725,52 @@ async function renderMine(tab) {
     }
   }
   shell("mine", h("h1", { class: "page-title" }, "My"), scrollingTabs(bar), content);
+}
+
+// deviceList shows where the user is signed in — browsers and apps — and
+// signs them out there.
+function deviceList() {
+  const box = h("div", {});
+  const when = t => {
+    const min = Math.floor((Date.now() / 1000 - t) / 60);
+    if (min < 5) return "now";
+    if (min < 60) return `${min} min ago`;
+    if (min < 24 * 60) return `${Math.floor(min / 60)} h ago`;
+    return "on " + date(t);
+  };
+  const date = t => new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+  async function load() {
+    let devices;
+    try { devices = await api("sessions"); } catch (err) { return fill(box, h("p", { class: "error" }, err.message)); }
+    const end = async id => {
+      try { await api("sessions" + (id ? "/" + id : ""), { method: "DELETE" }); } catch (err) { alert(err.message); }
+      load();
+    };
+    const others = devices.filter(d => !d.current).length;
+    fill(box,
+      h("p", { class: "dim" }, "The browsers and apps where you are signed in. Sign out of those you no longer use."),
+      h("div", { class: "devices" }, devices.map(d => h("div", { class: "history-entry device" },
+        h("div", { class: "grow" },
+          h("span", { class: "name" }, d.name, d.current && h("span", { class: "dim" }, " · this one")),
+          h("div", { class: "dim" }, [d.used && "Used " + when(d.used), "signed in on " + date(d.created)].filter(Boolean).join(" · "))),
+        !d.current && h("button", { class: "small", onclick: () => end(d.id) }, "Sign out")))),
+      others > 1 && h("div", { class: "row", style: "margin-top:14px" }, h("button", { class: "small danger", onclick: () => {
+        if (confirm("Sign out everywhere but here?")) end("");
+      } }, "Sign out everywhere else")));
+  }
+  load();
+  return box;
+}
+
+// findVideo is a movie, or an episode with those it is played in a row with.
+function findVideo(id) {
+  const movie = library.movies.find(m => m.id === id);
+  if (movie) return { item: movie };
+  for (const show of library.shows.map(asShow)) {
+    const queue = episodesOf(show), item = queue.find(e => e.id === id);
+    if (item) return { item, queue };
+  }
+  return null;
 }
 
 // historyList is the history of viewings, by day, newest first.
@@ -698,13 +790,16 @@ function historyList() {
   function entry(e) {
     const name = e.kind === "episode" ? e.showTitle : e.title;
     const sub = e.kind === "episode" ? `S${e.season}E${e.episode} · ${e.title}` : e.year || "";
-    const state = e.finished ? "watched to the end" : e.duration ? `stopped at ${Math.round(e.position / e.duration * 100)}%` : "";
+    const state = e.finished ? "watched to the end" : e.duration ? `stopped at ${time(e.position)} of ${time(e.duration)}` : "";
+    const again = !e.finished && e.position >= 30 && findVideo(e.itemId);
     const row = h("div", { class: "history-entry" },
       h(e.link ? "a" : "div", { class: "pic" + (e.wide ? " wide" : ""), href: e.link, style: e.image ? `background-image:url("${e.image}")` : "" }),
       h("div", { class: "grow" },
         e.link ? h("a", { class: "name", href: e.link }, name) : h("span", { class: "name" }, name, h("span", { class: "dim" }, " · no longer in the library")),
         sub && h("div", { class: "dim" }, sub),
         h("div", { class: "dim" }, [`${clock(e.started)}–${clock(e.ended)}`, minutes(e.watched) || "under a minute", state].filter(Boolean).join(" · "))),
+      again && h("button", { class: "small", title: `Resume from ${time(e.position)}`, "aria-label": `Resume from ${time(e.position)}`,
+        onclick: () => play(again.item, e.position, again.queue) }, icon("play")),
       h("button", { class: "small", title: "Remove from the history", "aria-label": "Remove from the history", onclick: async () => {
         try { await api("history/" + e.id, { method: "DELETE" }); row.remove(); } catch (err) { alert(err.message); }
       } }, "×"));
@@ -935,14 +1030,14 @@ function openEdit(x, opts = {}) {
     if (dirty) render();
   };
   const onKey = e => { if (e.key === "Escape" && !e.target.closest("input, textarea, select")) close(); };
-  const tabs = [["details", "Description"], ["images", "Images"], !movie && ["episodes", "Episodes"]].filter(Boolean);
+  const tabs = [["details", "Description"], ["images", "Images"], movie && x.versions && ["versions", "Versions"], !movie && ["episodes", "Episodes"]].filter(Boolean);
   let current = tabs[0][0];
   const body = h("div", {});
   const tabBar = h("div", { class: "tabs" });
   const choose = id => {
     current = id;
     tabBar.replaceChildren(...tabs.map(([tab, label]) => h("button", { class: tab === current ? "active" : "", onclick: () => choose(tab) }, label)));
-    body.replaceChildren({ details: detailsTab, images: imagesTab, episodes: episodesTab }[id]());
+    body.replaceChildren({ details: detailsTab, images: imagesTab, versions: versionsTab, episodes: episodesTab }[id]());
   };
   const text = (value, attrs) => h("input", { type: "text", value: value || "", ...attrs });
   // upload sends a picture chosen in a file field, then shows it in place.
@@ -1140,6 +1235,35 @@ function openEdit(x, opts = {}) {
         h("span", { class: "dim" }, "New frames from other moments of the film.")));
   }
 
+  // versionsTab lists the files of a movie. One that is another movie after
+  // all is identified on its own here.
+  function versionsTab() {
+    const holder = h("div", {}, h("p", { class: "dim" }, "Loading…"));
+    api("item/" + x.id).then(info => fill(holder,
+      h("p", { class: "dim" }, "The files of this movie. A description, artwork and a new name go to all of them; a file that is another movie can be told apart."),
+      h("div", { class: "ep-list" }, (info.versions || []).map(v => {
+        const other = h("div", { class: "hidden" });
+        return h("div", { class: "ep-edit version-file" }, h("div", { class: "grow" },
+          h("div", { class: "ep-head" }, h("b", {}, v.label), h("span", { class: "dim", title: v.file }, `${bytes(v.size)} · ${v.file}`)),
+          h("button", { type: "button", class: "small", onclick: () => {
+            other.classList.toggle("hidden");
+            if (other.firstChild) return;
+            other.append(identifyForm({
+              unit: { kind: "movie", title: x.title, year: x.year }, st: {}, auto: false,
+              search: q => api(`fix/${v.id}/search?q=${encodeURIComponent(q)}`),
+              resolve: async body => {
+                await api(`fix/${v.id}`, { json: { ...body, only: true } });
+                saved();
+                close();
+                toast("Filed as another title.");
+              },
+            }));
+          } }, "This is another movie…"),
+          other));
+      })))).catch(err => fill(holder, h("p", { class: "error" }, err.message)));
+    return holder;
+  }
+
   // episodesTab lists the episodes of one season; each is saved on its own.
   function episodesTab() {
     const holder = h("div", {}, h("p", { class: "dim" }, "Loading…"));
@@ -1204,69 +1328,165 @@ function openEdit(x, opts = {}) {
 
 // ----------------------------------------------------------------- player
 
+let playerSpeed = 1; // for as long as the page is open: the next episode goes on at it
+
+const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+const exitFullscreen = () => { if (fsElement()) (document.exitFullscreen || document.webkitExitFullscreen).call(document); };
+
 // play opens the player. Files the browser understands are played as they
 // are; others are converted by the server on the fly. A converted stream
 // has no fixed length, so seeking asks the server for a new one from that
 // moment, and the position is the start of the stream plus its own clock.
 // Safari takes the converted video as HLS, the only streamed form it plays
 // without downloading everything first; other browsers take a plain stream.
-async function play(item, startAt, queue) {
+//
+// The controls are the player's own for every video: the browser's cannot
+// seek in a converted stream (Safari even calls it a live broadcast), and
+// two sets of controls would behave in two ways.
+//
+// host is what goes full screen. It outlives the player when another episode
+// or version takes over, so that full screen is not left in between.
+async function play(item, startAt, queue, host) {
   let info;
-  try { info = await api("item/" + item.id); } catch (err) { return alert(err.message); }
-  const duration = info.duration;
+  try { info = await versionInfo(item); } catch (err) {
+    if (host) { exitFullscreen(); host.remove(); }
+    return alert(err.message);
+  }
+  host = host || h("div", { class: "player-host" });
+  let duration = info.duration;
   let converted = false, offset = 0, audio = 0, closed = false, session = null;
+  // Whether anything was played: until then there is no place to remember.
+  let started = false;
+  // Where the video is going but is not yet; null when it is there.
+  let pending = null;
   // Subtitles: the key of the track shown ("" for none), and the picture
   // track burned into the converted stream (-1 for none).
   const subTracks = info.subtitleTracks || [];
   let subKey = "", burn = -1;
 
-  const video = h("video", { controls: true, autoplay: true, playsInline: true });
+  const video = h("video", { autoplay: true, playsInline: true });
   const nativeHLS = !!video.canPlayType("application/vnd.apple.mpegurl");
   const note = h("div", { class: "note hidden" });
-  const slider = h("input", { type: "range", min: 0, max: Math.max(1, Math.floor(duration)), step: 1, "aria-label": "Seek" });
-  const clock = h("span", {});
-  // A converted stream is made while it plays: the browser does not know
-  // its length, and its own controls offer no seeking — Safari's full
-  // screen even calls it a live broadcast. So a converted video gets these
-  // controls instead of the browser's, and goes full screen with them.
-  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const say = text => { note.textContent = text || ""; note.classList.toggle("hidden", !text); };
+  const spinner = h("div", { class: "spinner hidden" });
+  const spin = on => spinner.classList.toggle("hidden", !on);
+  // A word in the middle of the picture on what a key or a tap just did.
+  const bubble = h("div", { class: "bubble" });
+  let bubbleTimer = null;
+  function flash(text) {
+    bubble.textContent = text;
+    bubble.classList.add("on");
+    clearTimeout(bubbleTimer);
+    bubbleTimer = setTimeout(() => bubble.classList.remove("on"), 700);
+  }
+
   const canFullscreen = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
   let leftFullscreen = 0;
   function toggleFullscreen() {
-    if (fsElement()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-    else if (canFullscreen) (box.requestFullscreen || box.webkitRequestFullscreen).call(box);
+    if (fsElement()) exitFullscreen();
+    else if (canFullscreen) (host.requestFullscreen || host.webkitRequestFullscreen).call(host);
     else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); // an iPhone: only the bare video can
   }
   const togglePlay = () => video.paused ? video.play().catch(() => {}) : video.pause();
-  const control = (name, label, action) => h("button", { class: "small", title: label, "aria-label": label, onclick: action }, icon(name));
+  // After a click the keys belong to the player again: Space must not press
+  // the same button once more. (A button pressed by a key keeps the focus.)
+  const control = (name, label, action) => h("button", { class: "small", title: label, "aria-label": label,
+    onclick: e => { action(); if (e.detail && !box.querySelector(".modal")) box.focus(); } }, icon(name));
+
+  const position = () => pending !== null ? pending : (converted ? offset : 0) + (video.currentTime || 0);
+  const slider = h("input", { type: "range", class: "timeline", min: 0, max: Math.max(1, Math.floor(duration)), step: 1, value: 0, "aria-label": "Seek" });
+  const hint = h("div", { class: "hint hidden" });
+  const now = h("span", {}), left = h("span", {});
+  function draw() {
+    const at = slider.matches(":active") ? +slider.value : position();
+    if (!slider.matches(":active")) slider.value = at;
+    let buffered = 0;
+    for (let i = 0; i < video.buffered.length; i++)
+      if (video.buffered.start(i) <= video.currentTime + 1) buffered = video.buffered.end(i) + (converted ? offset : 0);
+    const share = t => (duration ? Math.min(100, t / duration * 100) : 0) + "%";
+    slider.style.setProperty("--played", share(at));
+    slider.style.setProperty("--buffered", share(Math.max(at, buffered)));
+    slider.setAttribute("aria-valuetext", time(at));
+    now.textContent = time(at);
+    left.textContent = duration ? "−" + time(duration - at) : "";
+  }
+
+  // seekTo goes to a moment. In a converted stream only what the browser
+  // has already is there at once; for the rest the server starts anew, after
+  // a moment, so that several presses of a key are one jump.
+  let seekTimer = null, starting = false;
+  function seekTo(t) {
+    t = Math.max(0, duration ? Math.min(t, duration - 1) : t);
+    clearTimeout(seekTimer);
+    const has = ranges => {
+      for (let i = 0; i < ranges.length; i++) if (ranges.start(i) <= t - offset && t - offset < ranges.end(i)) return true;
+      return false;
+    };
+    if (!converted && !starting) {
+      if (pending !== null) pending = t; else video.currentTime = t; // before the file is open there is nowhere to go
+    } else if (!starting && has(video.buffered) && has(video.seekable)) {
+      pending = null;
+      video.currentTime = t - offset;
+    } else {
+      pending = t;
+      seekTimer = setTimeout(() => convert(t), 350);
+    }
+    draw();
+  }
+  function skip(by) {
+    seekTo(position() + by);
+    flash(`${by > 0 ? "+" : "−"}${Math.abs(by)} s`);
+  }
+  slider.addEventListener("input", draw);
+  slider.addEventListener("change", () => { seekTo(+slider.value); });
+  slider.addEventListener("pointermove", e => {
+    if (!duration || e.pointerType === "touch") return;
+    const r = slider.getBoundingClientRect();
+    const share = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    hint.textContent = time(share * duration);
+    hint.style.left = share * 100 + "%";
+    hint.classList.remove("hidden");
+  });
+  slider.addEventListener("pointerleave", () => hint.classList.add("hidden"));
+
   const playButton = control("play", "Play (Space)", togglePlay);
-  const muteButton = control("sound", "Sound", () => { video.muted = !video.muted; });
+  const muteButton = control("sound", "Sound (M)", () => { video.muted = !video.muted; });
   const volume = h("input", { type: "range", class: "volume", min: 0, max: 1, step: 0.05, value: 1, "aria-label": "Volume",
-    oninput: () => { video.volume = +volume.value; video.muted = video.volume === 0; } });
+    oninput: () => setVolume(+volume.value) });
+  function setVolume(v) {
+    video.volume = Math.max(0, Math.min(1, v));
+    video.muted = video.volume === 0;
+    try { localStorage.setItem("mk_volume", video.volume); } catch { /* private mode */ }
+  }
   const pipButton = (document.pictureInPictureEnabled || video.webkitSupportsPresentationMode) && control("pip", "Picture in picture", () => {
     if (video.webkitSetPresentationMode) video.webkitSetPresentationMode(video.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture");
     else if (document.pictureInPictureElement) document.exitPictureInPicture();
     else video.requestPictureInPicture().catch(() => {});
   });
   const fullscreen = (canFullscreen || video.webkitEnterFullscreen) && control("fullscreen", "Full screen (F)", toggleFullscreen);
-  const seek = h("div", { class: "seek glass hidden" }, playButton, slider, clock, muteButton, volume, pipButton, fullscreen);
   const showState = () => {
     playButton.replaceChildren(icon(video.paused ? "play" : "pause"));
     muteButton.replaceChildren(icon(video.muted || video.volume === 0 ? "muted" : "sound"));
     if (!volume.matches(":active")) volume.value = video.muted ? 0 : video.volume;
   };
   for (const ev of ["play", "pause", "volumechange"]) video.addEventListener(ev, showState);
+  try {
+    const kept = localStorage.getItem("mk_volume");
+    if (kept !== null) setVolume(+kept || 0);
+  } catch { /* private mode */ }
   showState();
+
+  // ---- what is chosen behind the gear
   const audioSelect = (info.audio || []).length > 1 && h("select", {
     "aria-label": "Audio track",
     onchange: () => { audio = +audioSelect.value; convert(position()); },
-  }, info.audio.map((a, i) => h("option", { value: i }, `Audio ${i + 1}: ${[a.title, a.language, a.codec].filter(Boolean).join(", ")}`)));
+  }, info.audio.map((a, i) => h("option", { value: i }, `${i + 1}: ${[a.title, a.language, a.codec].filter(Boolean).join(", ")}`)));
   // Text subtitles are shown by the browser over any stream; picture ones
   // (Blu-ray, DVD) only burned into a converted one, which they switch to.
   const subSelect = subTracks.length > 0 && h("select", {
     "aria-label": "Subtitles",
     onchange: () => chooseSubtitles(subSelect.value, true),
-  }, h("option", { value: "" }, "Subtitles: off"),
+  }, h("option", { value: "" }, "Off"),
     subTracks.map(t => h("option", { value: t.key }, t.image ? `${t.label} (burned in)` : t.label)));
   function chooseSubtitles(key, byHand) {
     const track = subTracks.find(t => t.key === key);
@@ -1285,16 +1505,56 @@ async function play(item, startAt, queue) {
   function showSubtitles() {
     for (const t of video.textTracks) t.mode = t.id === "sub-" + subKey ? "showing" : "disabled";
   }
-  const mode = h("button", { onclick: () => converted ? direct(position()) : convert(position()) });
-  const box = h("div", { class: "player" },
-    h("div", { class: "top glass" },
-      h("button", { onclick: close }, "← Back"),
-      h("span", { class: "name" }, item.show ? `${item.show} · S${item.season}E${item.episode} · ${item.title}` : fullTitle(item)),
-      audioSelect, subSelect, info.canTranscode && mode),
-    note, video, seek);
+  // The C key: the subtitles off, and the same ones on again.
+  let lastSub = "";
+  function toggleSubtitles() {
+    if (!subTracks.length) return flash("No subtitles");
+    if (subKey) { lastSub = subKey; chooseSubtitles("", true); } else chooseSubtitles(lastSub || (subTracks.find(t => !t.image) || subTracks[0]).key, true);
+    const track = subTracks.find(t => t.key === subKey);
+    flash(track ? track.label : "Subtitles off");
+  }
+  // Another version goes on from the same moment.
+  const version = versionSelect(info, id => {
+    const at = position();
+    chooseVersion(item, id);
+    close(true).then(() => play(item, at, queue, host));
+  });
+  const speed = h("select", { "aria-label": "Speed", onchange: () => { playerSpeed = +speed.value; setSpeed(); } },
+    [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(v => h("option", { value: v, selected: v === playerSpeed }, v === 1 ? "Normal" : v + "×")));
+  // A new source goes back to the default speed, so that is set as well.
+  const setSpeed = () => { video.defaultPlaybackRate = video.playbackRate = playerSpeed; };
+  setSpeed();
+  const mode = info.canTranscode && h("select", { "aria-label": "Playback", onchange: () => mode.value === "direct" ? direct(position()) : convert(position()) },
+    h("option", { value: "direct" }, "Original file"), h("option", { value: "converted" }, "Converted by the server"));
+  const option = (label, field) => field && h("label", {}, h("span", {}, label), field);
+  const options = h("div", { class: "options glass hidden" },
+    option("Subtitles", subSelect), option("Audio", audioSelect), option("Version", version), option("Speed", speed), option("Playback", mode));
+  const showOptions = on => { options.classList.toggle("hidden", !on); wake(); };
+  const gear = control("settings", "Subtitles, audio, speed", () => showOptions(options.classList.contains("hidden")));
 
-  const position = () => (converted ? offset : 0) + (video.currentTime || 0);
-  const say = text => { note.textContent = text || ""; note.classList.toggle("hidden", !text); };
+  // ---- the next episode
+  const place = queue ? queue.findIndex(e => e.id === item.id) : -1;
+  const following = place >= 0 ? queue[place + 1] : null;
+  const goOn = () => { close(true); play(following, undefined, queue, host); };
+
+  const box = h("div", { class: "player" },
+    video, spinner, bubble,
+    h("div", { class: "top glass" },
+      h("button", { onclick: () => close() }, "← Back"),
+      h("span", { class: "name" }, item.show ? `${item.show} · S${item.season}E${item.episode} · ${item.title}` : fullTitle(item))),
+    note, options,
+    h("div", { class: "seek glass" },
+      h("div", { class: "line" }, now, h("div", { class: "track" }, slider, hint), left),
+      h("div", { class: "buttons" },
+        playButton,
+        control("back10", "Back 10 seconds (←)", () => skip(-10)),
+        control("forward10", "Forward 10 seconds (→)", () => skip(10)),
+        following && control("next", "Next episode (N)", goOn),
+        h("span", { class: "sound" }, muteButton, volume),
+        h("span", { class: "spacer" }),
+        control("link", "Links for other players", () => { showOptions(false); openLinks(item, { info, audio, burn, parent: box }); }),
+        gear, pipButton, fullscreen)));
+
   const endSession = () => {
     if (session) api("hls/s/" + session, { method: "DELETE" }).catch(() => {});
     session = null;
@@ -1311,53 +1571,73 @@ async function play(item, startAt, queue) {
     // The browser sets up the tracks a moment later.
     setTimeout(showSubtitles, 0);
   }
+  let attempt = 0; // counts the streams asked for: an answer that comes after a later one is dropped
   function direct(at) {
+    attempt++;
+    clearTimeout(seekTimer);
     endSession();
-    converted = false; offset = 0; say("");
+    converted = starting = false; offset = 0; say("");
     if (burn >= 0) { burn = -1; subKey = ""; if (subSelect) subSelect.value = ""; } // the original has no burned-in subtitles
-    box.classList.remove("custom", "idle");
-    video.controls = true; // the browser's own: the file has a length, they can seek
-    mode.textContent = "Does not play? Convert";
-    seek.classList.add("hidden");
+    audio = 0; if (audioSelect) audioSelect.value = 0; // the browser plays its first track
+    if (mode) mode.value = "direct";
+    pending = at || 0; // gone to once the file is open
     video.src = `/api/stream/${info.id}`;
-    video.addEventListener("loadedmetadata", () => { if (at > 0) video.currentTime = at; }, { once: true });
     subtitles(0);
+    draw();
   }
+  video.addEventListener("loadedmetadata", () => {
+    if (converted) return;
+    if (!duration && isFinite(video.duration)) { // the server has no ffprobe to know it
+      duration = video.duration;
+      slider.max = Math.floor(duration);
+    }
+    if (pending > 0) video.currentTime = pending;
+    pending = null;
+  });
   // convert plays a stream the server converts from a moment of the video.
   // The new position counts only once the server has started it: if it
-  // cannot, the seek bar goes back to where the video really is.
+  // cannot, the timeline goes back to where the video really is.
   async function convert(at) {
-    if (!info.canTranscode) return say("The browser cannot play this file, and the server has no ffmpeg to convert it. Download the file and open it in a player.");
-    const from = Math.max(0, Math.floor(at || 0));
-    mode.textContent = "Play the original";
-    seek.classList.remove("hidden");
-    video.controls = false; // ours instead, see above
-    box.classList.add("custom"); // over the picture, hidden while it plays
+    if (closed) return;
+    if (!info.canTranscode) { spin(false); return say("The browser cannot play this file, and the server has no ffmpeg to convert it. Download the file and open it in a player."); }
+    const from = Math.max(0, Math.floor(at || 0)), mine = ++attempt;
+    clearTimeout(seekTimer);
+    pending = from;
+    if (mode) mode.value = "converted";
+    say("");
+    spin(true);
     wake();
+    draw();
     if (nativeHLS) {
-      say("");
+      starting = true;
+      let stream;
       try {
         // The server ends this viewer's previous stream itself.
-        const started = await api(`hls/start/${info.id}`, { json: { start: from, audio, ...(burn >= 0 ? { burn } : {}) } });
-        if (closed) return api("hls/s/" + started.id, { method: "DELETE" }).catch(() => {});
-        session = started.id;
-        converted = true; offset = from;
-        video.src = started.url;
+        stream = await api(`hls/start/${info.id}`, { json: { start: from, audio, ...(burn >= 0 ? { burn } : {}) } });
       } catch (err) {
-        slider.value = position();
+        if (closed || mine !== attempt) return;
+        starting = false;
+        pending = null;
+        spin(false);
+        if (mode && !converted) mode.value = "direct";
+        draw();
         return say(/busy/.test(err.message) ? "The server is busy converting other videos: try again in a moment." : err.message);
       }
+      if (closed || mine !== attempt) return api("hls/s/" + stream.id, { method: "DELETE" }).catch(() => {});
+      starting = false;
+      session = stream.id;
+      video.src = stream.url;
     } else {
-      converted = true; offset = from; say("");
-      video.src = `/api/transcode/${info.id}?start=${offset}&audio=${audio}` + (burn >= 0 ? `&burn=${burn}` : "");
+      video.src = `/api/transcode/${info.id}?start=${from}&audio=${audio}` + (burn >= 0 ? `&burn=${burn}` : "");
     }
-    slider.value = offset;
+    converted = true; offset = from; pending = null;
     subtitles(offset);
+    draw();
     video.play().catch(() => {});
   }
   video.addEventListener("error", () => {
-    if (closed || !video.error) return;
-    if (!converted) convert(position() || startPosition);
+    if (closed || !video.error || starting) return;
+    if (!converted) convert(position());
     else recover();
   });
 
@@ -1366,7 +1646,7 @@ async function play(item, startAt, queue) {
   // stopped. Several failures in a row are reported instead.
   let restarts = 0, lastTime = -1, stuckSince = 0;
   function recover() {
-    if (restarts++ >= 3) return say("Playback keeps stopping: the server may be busy. Try again later, or download the file.");
+    if (restarts++ >= 3) { spin(false); return say("Playback keeps stopping: the server may be busy. Try again later, or download the file."); }
     convert(position());
   }
   const watchdog = setInterval(() => {
@@ -1380,95 +1660,201 @@ async function play(item, startAt, queue) {
     if (!stuckSince) stuckSince = Date.now();
     else if (Date.now() - stuckSince > 20000) { stuckSince = 0; lastTime = -1; recover(); }
   }, 2000);
-  video.addEventListener("timeupdate", () => {
-    if (!slider.matches(":active")) slider.value = position();
-    clock.textContent = `${time(position())} / ${time(duration)}`;
-  });
-  slider.addEventListener("change", () => convert(+slider.value));
+  for (const ev of ["timeupdate", "progress", "seeked"]) video.addEventListener(ev, draw);
+  for (const ev of ["loadstart", "waiting", "seeking"]) video.addEventListener(ev, () => { if (!closed) spin(true); });
+  for (const ev of ["playing", "canplay", "seeked"]) video.addEventListener(ev, () => spin(false));
+  video.addEventListener("playing", () => { started = true; });
   video.addEventListener("ended", async () => {
-    await report(duration);
-    const i = queue ? queue.findIndex(e => e.id === item.id) : -1;
-    close();
-    if (i >= 0 && queue[i + 1]) play(queue[i + 1], 0, queue);
+    // A conversion that broke off ends the stream too: that is not the end
+    // of the film, and must not count as watched.
+    if (converted && duration && position() < duration * 0.9) return recover();
+    await report(duration || position());
+    if (closed) return;
+    if (following) goOn(); else close();
   });
 
+  // ---- the place of this viewer, kept by the server
   let lastReport = 0;
-  async function report(at, stopped) {
+  async function report(at, stopped, leaving) {
     lastReport = Date.now();
-    if (me.guest) return; // nothing is remembered without an account
-    try { await api("progress/" + info.id + (stopped ? "?stopped=1" : ""), { json: { position: at } }); } catch { /* next time */ }
+    if (!started || !me || me.guest) return; // nothing is remembered without an account
+    try { await api("progress/" + info.id + (stopped ? "?stopped=1" : ""), { json: { position: at }, keepalive: !!leaving }); } catch { /* next time */ }
   }
   const ticker = setInterval(() => { if (!video.paused && Date.now() - lastReport > 9000) report(position()); }, 2000);
-  video.addEventListener("pause", () => report(position()));
+  video.addEventListener("pause", () => { if (!closed && !video.ended) report(position()); });
+  // The tab closed, or a phone put away: the browser still sends a request
+  // marked keepalive. Phones may end a hidden page without another word.
+  const onLeave = () => report(position(), true, true);
+  const onHidden = () => { if (document.hidden) report(position(), false, true); };
+  window.addEventListener("pagehide", onLeave);
+  document.addEventListener("visibilitychange", onHidden);
 
-  function close() {
-    if (closed) return;
+  // close ends the player; with keep its host stays for the one that follows.
+  function close(keep) {
+    if (closed) return Promise.resolve();
     closed = true;
     clearInterval(ticker);
     clearInterval(watchdog);
-    clearTimeout(idleTimer);
+    for (const t of [idleTimer, seekTimer, clickTimer, bubbleTimer]) clearTimeout(t);
     const at = position();
     video.pause(); video.removeAttribute("src"); video.load(); // stops the download and the conversion
     endSession();
-    if (fsElement()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
     box.remove();
+    if (!keep) { exitFullscreen(); host.remove(); }
     document.removeEventListener("keydown", onKey);
     document.removeEventListener("fullscreenchange", onFullscreen);
     document.removeEventListener("webkitfullscreenchange", onFullscreen);
-    (at > 0 ? report(at, true) : Promise.resolve()).then(render);
+    document.removeEventListener("visibilitychange", onHidden);
+    window.removeEventListener("pagehide", onLeave);
+    return report(at, true).then(render);
   }
+
+  // By the place of the key, not its letter: they work in any layout.
+  const keys = {
+    Space: togglePlay, KeyK: togglePlay,
+    ArrowLeft: () => skip(-10), KeyJ: () => skip(-10), ArrowRight: () => skip(10), KeyL: () => skip(10),
+    ArrowUp: () => { setVolume(video.volume + 0.1); flash(`Volume ${Math.round(video.volume * 100)}%`); },
+    ArrowDown: () => { setVolume(video.volume - 0.1); flash(`Volume ${Math.round(video.volume * 100)}%`); },
+    KeyM: () => { video.muted = !video.muted; flash(video.muted ? "Sound off" : "Sound on"); },
+    KeyF: () => fullscreen && toggleFullscreen(),
+    KeyC: toggleSubtitles,
+    KeyN: () => following && goOn(),
+    Home: () => seekTo(0),
+  };
   const onKey = e => {
+    if (e.ctrlKey || e.metaKey || e.altKey || box.querySelector(".modal")) return;
     wake();
-    // Escape first leaves full screen; only the next one closes the player.
-    if (e.key === "Escape" && !fsElement() && Date.now() - leftFullscreen > 500) close();
-    else if (!converted || e.target.closest("input, select, button")) return;
-    else if ((e.key === "f" || e.key === "F") && fullscreen) toggleFullscreen();
-    else if (e.key === " " || e.key === "k") { e.preventDefault(); togglePlay(); }
+    if (e.key === "Escape") {
+      if (!options.classList.contains("hidden")) showOptions(false);
+      // Escape first leaves full screen; only the next one closes the player.
+      else if (!fsElement() && Date.now() - leftFullscreen > 500) close();
+      return;
+    }
+    const field = e.target.closest("select, input");
+    if (field && field !== slider || e.code === "Space" && e.target.closest("button")) return;
+    const digit = /^Digit(\d)$/.exec(e.code);
+    const action = digit ? () => duration && seekTo(duration * digit[1] / 10) : keys[e.code];
+    if (!action) return;
+    e.preventDefault();
+    action();
   };
   document.addEventListener("keydown", onKey);
   const onFullscreen = () => { if (!fsElement()) leftFullscreen = Date.now(); };
   document.addEventListener("fullscreenchange", onFullscreen);
   document.addEventListener("webkitfullscreenchange", onFullscreen);
-  // Our controls lie over the picture and fade away while the video plays
+  // The controls lie over the picture and fade away while the video plays
   // and nobody touches anything; a move of the mouse, a tap or a key brings
-  // them back. (They lie over it only without the browser's controls:
-  // Safari puts its own buttons in the corners of the video.)
-  let idleTimer = null, wokenByTap = false;
+  // them back. (A finger leaves :hover behind where it last tapped.)
+  const hovers = matchMedia("(hover: hover)").matches;
+  let idleTimer = null, wokenByTap = false, touch = false;
   function wake() {
     box.classList.remove("idle");
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      const busy = video.paused || slider.matches(":active") || box.querySelector(".top:hover, .seek:hover, select:focus");
-      if (converted && !busy && !closed) box.classList.add("idle");
+      const busy = video.paused || slider.matches(":active") || !options.classList.contains("hidden") || box.querySelector(".modal") ||
+        hovers && box.querySelector(".top:hover, .seek:hover");
+      if (!busy && !closed) box.classList.add("idle");
     }, 3000);
   }
-  box.addEventListener("mousemove", wake);
-  box.addEventListener("keydown", wake);
-  video.addEventListener("pointerdown", () => { wokenByTap = box.classList.contains("idle"); wake(); });
+  box.addEventListener("pointermove", e => { if (e.pointerType !== "touch") wake(); });
   for (const ev of ["play", "pause"]) video.addEventListener(ev, wake);
-  // Without the browser's controls a click on the picture pauses, as with
-  // them; a tap that only brings the controls back does not.
-  let clickTimer = null;
-  video.addEventListener("click", () => {
-    if (!converted) return;
-    if (wokenByTap) { wokenByTap = false; return; }
-    clearTimeout(clickTimer);
-    clickTimer = setTimeout(togglePlay, 250); // not when it is the first half of a double click
+  video.addEventListener("pointerdown", e => {
+    touch = e.pointerType === "touch";
+    wokenByTap = box.classList.contains("idle");
+    wake();
   });
-  video.addEventListener("dblclick", () => { if (converted && fullscreen) { clearTimeout(clickTimer); toggleFullscreen(); } });
+  // A click on the picture pauses, a double one goes full screen. A finger
+  // shows and hides the controls instead; two taps skip — on the left back,
+  // on the right ahead — or pause in the middle.
+  let clickTimer = null;
+  video.addEventListener("click", e => {
+    if (!options.classList.contains("hidden")) return showOptions(false);
+    const second = clickTimer !== null;
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    if (!second) {
+      clickTimer = setTimeout(() => {
+        clickTimer = null;
+        if (!touch) togglePlay();
+        else if (!wokenByTap && !video.paused) box.classList.add("idle");
+      }, 250);
+    } else if (touch) {
+      const share = e.clientX / box.clientWidth;
+      if (share < 1 / 3) skip(-10); else if (share > 2 / 3) skip(10); else togglePlay();
+    } else if (fullscreen) toggleFullscreen();
+  });
 
   const startPosition = startAt !== undefined ? startAt : (info.position || 0);
+  if (startAt === undefined && startPosition > 0) {
+    const resumed = h("div", { class: "resumed glass" }, `Resumed from ${time(startPosition)}`,
+      h("button", { class: "small", onclick: () => { resumed.remove(); seekTo(0); box.focus(); } }, "Start over"));
+    box.append(resumed);
+    setTimeout(() => resumed.remove(), 8000);
+  }
   // The subtitles chosen last time: the same language again, if the video
   // has it as text (picture ones would force a conversion).
   let remembered = "";
   try { remembered = localStorage.getItem("mk_subtitles") || ""; } catch { /* private mode */ }
   const again = remembered && remembered !== "off" && subTracks.find(t => !t.image && (t.lang || t.label) === remembered);
   if (again) { subKey = again.key; if (subSelect) subSelect.value = subKey; }
-  document.body.append(box);
+  host.append(box);
+  if (!host.isConnected) document.body.append(host);
   box.tabIndex = -1;
   box.focus(); // not the page's Play button beneath: Space is for the player now
+  wake();
   // Start converted right away when the server knows the browser cannot play the file.
   if (info.direct === false) convert(startPosition); else direct(startPosition);
+}
+
+// ----------------------------------------------------------------- links
+
+// copyFrom copies what a field holds. Browsers have the clipboard only on
+// https and localhost; a server at home is neither, so there is the old way.
+async function copyFrom(field) {
+  try { await navigator.clipboard.writeText(field.value); return true; } catch { /* the old way */ }
+  field.focus();
+  field.setSelectionRange(0, field.value.length);
+  try { return document.execCommand("copy"); } catch { return false; }
+}
+
+// openLinks shows the full addresses of a video for players that cannot sign
+// in: the file itself, and the same converted, as HLS. Opened from the
+// player, the HLS has the sound and the burned-in subtitles chosen there.
+async function openLinks(item, { info, audio = 0, burn = -1, parent = document.body } = {}) {
+  if (!info) {
+    try { info = await versionInfo(item); } catch (err) { return alert(err.message); }
+  }
+  const body = h("div", {});
+  const row = (label, path, about) => {
+    const field = h("input", { type: "text", class: "grow", readOnly: true, value: location.origin + path, "aria-label": label, onclick: () => field.select() });
+    const copy = h("button", { onclick: async () => {
+      copy.textContent = await copyFrom(field) ? "Copied" : "Press Ctrl+C";
+      setTimeout(() => { copy.textContent = "Copy"; }, 2000);
+    } }, "Copy");
+    return h("div", { class: "field link" }, h("span", {}, label), h("div", { class: "row" }, field, copy), h("p", { class: "dim" }, about));
+  };
+  const track = (info.audio || []).length > 1 && h("select", { "aria-label": "Audio track of the HLS", onchange: () => { audio = +track.value; load(); } },
+    info.audio.map((a, i) => h("option", { value: i, selected: i === audio }, `${i + 1}: ${[a.title, a.language, a.codec].filter(Boolean).join(", ")}`)));
+  async function load() {
+    let links;
+    try { links = await api(`link/${info.id}?audio=${audio}` + (burn >= 0 ? `&burn=${burn}` : "")); } catch (err) { return fill(body, h("p", { class: "error" }, err.message)); }
+    const until = new Date(links.expires * 1000).toLocaleDateString(undefined, { day: "numeric", month: "long" });
+    fill(body,
+      row("File", links.file, "The original, with the audio tracks and subtitles inside it."),
+      links.hls && row("HLS", links.hls, `Converted by the server to H.264 and AAC, for players that do not take the original${burn >= 0 ? "; with the chosen subtitles in the picture" : ""}.`),
+      links.hls && track && h("label", { class: "field" }, h("span", {}, "Audio track of the HLS"), track),
+      h("p", { class: "dim" }, `They open this video in VLC, mpv, Infuse or a browser without signing in: anyone who has them can watch it, until ${until}.`
+        + (me && !me.guest ? " Changing your password cancels them. What is watched there is not in your history." : "")));
+  }
+  const close = () => { sheet.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") close(); };
+  const sheet = h("div", { class: "modal", onclick: e => { if (e.target === sheet) close(); } },
+    h("div", { class: "panel glass sheet links" },
+      h("div", { class: "row" }, h("h2", { class: "grow", style: "margin:0" }, "Links for other players"), h("button", { class: "small", onclick: close }, "Close")),
+      body));
+  document.addEventListener("keydown", onKey);
+  parent.append(sheet);
+  load();
 }
 
 // -------------------------------------------------------------- downloads
@@ -1476,6 +1862,7 @@ async function play(item, startAt, queue) {
 const stateNames = { downloading: "Downloading", organizing: "Organizing", attention: "Needs you", done: "In the library", error: "Failed" };
 
 async function renderDownloads() {
+  const drawing = renders; // another page may be opened while this one is fetched
   const source = h("input", { type: "text", class: "grow", placeholder: "magnet:?xt=…  or  https://…/file.mkv  or  https://…/file.torrent", "aria-label": "Link" });
   const file = h("input", { type: "file", accept: ".torrent,application/x-bittorrent", "aria-label": "Torrent file" });
   const error = h("p", { class: "error" });
@@ -1484,6 +1871,7 @@ async function renderDownloads() {
   // last choice is offered again).
   let roots = [];
   try { roots = await api("downloads/libraries"); } catch { /* by kind, then */ }
+  if (drawing !== renders) return;
   const kindNote = { movies: "movies", shows: "series", "": "movies and series" };
   const rootName = r => `${r.path} — ${kindNote[r.kind || ""]}${r.free >= 0 ? ` · ${bytes(r.free)} free` : ""}`;
   const rootOptions = chosen => [h("option", { value: "", selected: !chosen }, "Automatically: each title to a folder of its kind"),
@@ -1561,14 +1949,14 @@ async function renderDownloads() {
         h("a", { class: "grow", href: `#${t.kind}/${t.id}` }, fullTitle(t), t.year ? ` (${t.year})` : ""),
         h("button", { class: "small", onclick: () => fixFiled(t) }, "Wrong? Fix…"))));
     // Where it goes, changeable until it is filed.
-    const where = roots.length > 1 && ["downloading", "attention"].includes(d.state) && h("div", { class: "row download-root" },
+    const where = roots.length > 1 && (d.kept || ["downloading", "attention"].includes(d.state)) && h("div", { class: "row download-root" },
       h("span", { class: "dim" }, "Save to"),
       h("select", { "aria-label": "Library folder", onchange: e => alerting("/root", { json: { root: e.target.value } }) }, rootOptions(d.root || "")));
     return h("div", { class: "panel glass download" },
       h("div", { class: "head" },
         h("span", { class: "name" }, d.name),
         h("span", { class: "state " + d.state }, stateNames[d.state] || d.state),
-        h("button", { class: "small danger", onclick: () => confirm(d.state === "downloading" ? "Stop this download?" : "Remove this entry?") && alerting("", { method: "DELETE" }) },
+        h("button", { class: "small danger", onclick: () => confirm(d.state === "downloading" ? "Stop this download?" : d.kept ? "Delete the downloaded files?" : "Remove this entry?") && alerting("", { method: "DELETE" }) },
           d.state === "downloading" ? "Stop" : "Remove")),
       d.state === "organizing" && [
         h("progress", d.toMove ? { value: d.moved, max: d.toMove } : {}),
@@ -1583,6 +1971,9 @@ async function renderDownloads() {
       presetBox,
       where,
       d.error && h("p", { class: "error" }, d.error),
+      d.kept && h("div", { class: "row" },
+        h("button", { class: "small primary", onclick: () => alerting("/retry", { method: "POST" }) }, "Try again"),
+        h("span", { class: "dim" }, "The files are downloaded and stay until this entry is removed.")),
       titles,
       d.log && h("details", { class: "log-box", open: d.state !== "done" }, h("summary", { class: "dim" }, "What was done"), h("pre", { class: "log" }, d.log)),
       (d.pending || []).map((u, i) => identifyForm({
@@ -1603,7 +1994,7 @@ async function renderDownloads() {
     list);
   const refresh = async () => { try { draw(await api("downloads")); } catch { /* shown on the next tick */ } };
   await refresh();
-  pollTimer = setInterval(refresh, 2000);
+  if (drawing === renders) pollTimer = setInterval(refresh, 2000);
 }
 
 // --------------------------------------------------------------- settings
@@ -1820,7 +2211,7 @@ function metadataTab(view, save) {
   }));
   drawSources();
   const tmdbUrl = h("input", { type: "text", value: view.tmdbUrl || "", placeholder: "https://api.themoviedb.org/3", oninput: () => { change.tmdbUrl = tmdbUrl.value; } });
-  const tmdbImageUrl = h("input", { type: "text", value: view.tmdbImageUrl || "", placeholder: "https://image.tmdb.org/t/p", oninput: () => { change.tmdbImageUrl = tmdbImageUrl.value; } });
+  const tmdbImageUrl = h("input", { type: "text", value: view.tmdbImageUrl || "", placeholder: "https://image.tmdb.org/t/p/original", oninput: () => { change.tmdbImageUrl = tmdbImageUrl.value; } });
   return h("div", {},
     h("div", { class: "panel glass" },
       h("h2", { style: "margin-top:0" }, "Catalogue keys"),
@@ -1861,7 +2252,9 @@ function serverTab(view, save) {
       h("h2", { style: "margin-top:0" }, "Conversion"),
       field("Hardware conversion", hw, lockedNote(view.locked, "server.hwaccel") || `In use now: ${view.hwInUse}. Without a card that works, the processor converts.`),
       field("Folder of screenshots and stills", pathInput(text("server.cache", "cache", view.cache, { placeholder: view.cacheDir, spellcheck: false })),
-        lockedNote(view.locked, "server.cache") || `Now: ${view.cacheDir}. Empty: .cache in the first library folder. Moving it is harmless: the images are made again.`)),
+        lockedNote(view.locked, "server.cache") || `Now: ${view.cacheDir}. Empty: .cache in the first library folder. Moving it is harmless: the images are made again.`),
+      field("Folder of converted video", pathInput(text("server.temp", "temp", view.temp, { placeholder: view.tempDir, spellcheck: false })),
+        lockedNote(view.locked, "server.temp") || `Now: ${view.tempDir}. Kept only while it is watched: up to a few gigabytes. Empty: the system's temporary folder.`)),
     h("div", { class: "panel glass" },
       h("h2", { style: "margin-top:0" }, "Database"),
       field("Database file", pathInput(text("server.database", "database", view.database, { spellcheck: false }), "mediakeeper.db"),
@@ -1892,6 +2285,10 @@ async function usersPanel(body) {
           h("td", {}, h("div", { class: "row" },
             h("button", { class: "small", onclick: () => { const p = prompt(`New password for ${u.name}`); if (p) save({ name: u.name, password: p, admin: u.admin }); } }, "Change password"),
             u.id !== me.id && h("button", { class: "small", onclick: () => save({ name: u.name, password: "", admin: !u.admin }) }, u.admin ? "Make a viewer" : "Make an administrator"),
+            h("button", { class: "small", onclick: async () => {
+              if (!confirm(u.id === me.id ? "Sign yourself out on all other devices?" : `Sign ${u.name} out on all devices?`)) return;
+              try { await api(`users/${u.id}/sessions`, { method: "DELETE" }); again(); } catch (err) { error.textContent = err.message; }
+            } }, "Sign out everywhere"),
             u.id !== me.id && h("button", {
               class: "small danger",
               onclick: async () => { if (confirm(`Delete ${u.name}?`)) { try { await api("users/" + u.id, { method: "DELETE" }); again(); } catch (err) { error.textContent = err.message; } } },

@@ -64,6 +64,7 @@ type ServerOptions struct {
 	Roots    []Root
 	Database string // the SQLite file of accounts and watch states; "" for the default
 	Cache    string // the folder of generated images; "" for .cache in the first folder
+	Temp     string // the folder of converted video while it is watched; "" for the system's
 	HWAccel  string // a graphics card for conversions: auto, vaapi, qsv, nvenc; "" for none
 	Name     string
 	Port     int
@@ -93,7 +94,7 @@ func NewServer(o ServerOptions, log func(string, ...any)) (*Server, error) {
 	cfg.Libraries = keyed(o.Roots)
 	cfg.Server.Name, cfg.Server.Port, cfg.Server.NoTags = o.Name, o.Port, o.NoTags
 	cfg.Server.DLNA, cfg.Server.Guests = &o.DLNA, &o.Guests
-	cfg.Server.Cache, cfg.Server.HWAccel = o.Cache, o.HWAccel
+	cfg.Server.Cache, cfg.Server.Temp, cfg.Server.HWAccel = o.Cache, o.Temp, o.HWAccel
 	s.live.cfg, s.live.locked, s.live.dataDir = withDefaults(cfg), o.Locked, filepath.Dir(o.Database)
 	if s.live.locked == nil {
 		s.live.locked = map[string]string{}
@@ -107,13 +108,15 @@ func NewServer(o ServerOptions, log func(string, ...any)) (*Server, error) {
 			return nil, err
 		}
 	}
+	s.prober.keep(auth)
 	s.lib = NewLibrary(roots, s.prober)
+	s.lib.marks = auth
 	s.lib.log = log
 	if _, err := s.lib.Catalog(); err != nil {
 		return nil, err
 	}
 	if o.DLNA {
-		if s.dlna, err = newDLNAServer(roots, auth.ServerID, o.Name, o.Port, log, s.prober); err != nil {
+		if s.dlna, err = newDLNAServer(roots, auth.ServerID, o.Name, o.Port, log, s.prober, s.lib.Files); err != nil {
 			return nil, err
 		}
 	}
@@ -225,6 +228,7 @@ func (s *Server) moved(before *Catalog, paths map[string]string) {
 
 // viewing is what the history keeps of a video.
 func viewing(it *CatItem) Viewing {
+	it = it.main()
 	v := Viewing{ItemID: it.ID, Kind: it.Kind, Title: it.Title, Year: it.Year}
 	if it.Kind == kindEpisode {
 		v.ShowID, v.ShowTitle, v.Season, v.Episode = it.Show.ID, it.Show.Title, it.Season.Number, it.Episode
@@ -249,9 +253,7 @@ func (s *Server) rootFor(path string) Root {
 func (s *Server) refresh() {
 	s.lib.Invalidate()
 	if s.dlna != nil {
-		s.dlna.mu.Lock()
-		s.dlna.scanned = time.Time{}
-		s.dlna.mu.Unlock()
+		s.dlna.scan.invalidate()
 	}
 }
 
@@ -274,6 +276,9 @@ func (s *Server) Handler() http.Handler {
 		case strings.HasPrefix(p, "/api/"):
 			s.api(w, r)
 			return
+		case strings.HasPrefix(p, "/link/"):
+			s.serveLink(w, r)
+			return
 		case p == "/favicon.ico" || strings.HasPrefix(p, "/apple-touch-icon"):
 			// Browsers ask for these by themselves, whatever the page says:
 			// the iPhone for its home screen and bookmarks.
@@ -286,6 +291,11 @@ func (s *Server) Handler() http.Handler {
 		if dlna != nil {
 			for _, prefix := range dlnaPrefixes {
 				if strings.HasPrefix(p, prefix) {
+					if !fromLocalNetwork(r) {
+						s.log("refused DLNA to %s: it is for the local network only", clientIP(r))
+						http.Error(w, "DLNA has no login and is for the local network only", http.StatusForbidden)
+						return
+					}
 					dlna.ServeHTTP(w, r)
 					return
 				}
@@ -333,6 +343,41 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// fromLocalNetwork tells whether a request comes from the local network.
+// DLNA knows no login, so a server that is also reached from the internet
+// must not give the library away through it. What a reverse proxy passes on
+// comes from anywhere, whatever the proxy's own address is.
+func fromLocalNetwork(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	host, _, _ := strings.Cut(clientIP(r), "%") // an IPv6 zone
+	return localAddress(net.ParseIP(host))
+}
+
+func localAddress(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if ip.To4() != nil {
+		return false
+	}
+	// With IPv6 the devices at home have public addresses: those of the
+	// network this machine is in.
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() == nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -526,7 +571,27 @@ func Serve(ui *UI, o ServerOptions) error {
 	ui.Printf("Press Ctrl+C to stop.\n\n")
 
 	go s.screens.run()
-	server := &http.Server{Handler: s.Handler()}
+	go func() {
+		tick := time.NewTicker(30 * time.Second)
+		defer tick.Stop()
+		sweep := time.NewTicker(streamDead)
+		defer sweep.Stop()
+		s.sweepStreams()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				s.rootsBack()
+			case <-sweep.C: // what a crash just before this start left is only now old enough
+				s.sweepStreams()
+			}
+		}
+	}()
+	// No limit on reading or writing as such: a film is one long answer, and
+	// uploads of torrents may be slow. But who connects and says nothing
+	// does not hold a connection for ever.
+	server := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
 	select {

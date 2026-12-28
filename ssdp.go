@@ -196,7 +196,7 @@ func (s *ssdpServer) listen(conn *net.UDPConn, idx int) {
 			return // closed
 		}
 		st := ssdpSearchTarget(buf[:n])
-		if st == "" || s.ifaceFor(remote.IP) != idx || s.senders[idx] == nil {
+		if st == "" || !localAddress(remote.IP) || s.ifaceFor(remote.IP) != idx || s.senders[idx] == nil {
 			continue
 		}
 		for _, t := range s.targets() {

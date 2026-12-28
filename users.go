@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,18 @@ type session struct {
 	UserID  string    `json:"user"`
 	Device  string    `json:"device,omitempty"`
 	Created time.Time `json:"created"`
+	Used    time.Time `json:"-"` // the latest request with the token
+	noted   time.Time // when Used was last written to the database
+}
+
+// Device is a place a user is signed in: what the list of their devices
+// shows. ID stands for the token, which never leaves the server again.
+type Device struct {
+	ID      string
+	Name    string
+	Created time.Time
+	Used    time.Time // zero: not since this version of the server came
+	Current bool
 }
 
 // Auth keeps the accounts, their login tokens and everything users do with
@@ -89,11 +102,13 @@ type Auth struct {
 	path     atomic.Pointer[string]
 	memory   atomic.Bool // not on disk yet: the first start has not chosen its place
 	ServerID string
+	linkKey  []byte // signs the links to videos (links.go)
 
 	mu       sync.Mutex
 	users    []*User
 	sessions map[string]*session             // by token
 	watched  map[string]map[string]*Progress // user -> video, series or movie
+	versions map[string][]string             // video -> all versions of its title (setVersions)
 }
 
 const authSchema = `
@@ -109,7 +124,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	token   TEXT PRIMARY KEY,
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	device  TEXT NOT NULL DEFAULT '',
-	created INTEGER NOT NULL
+	created INTEGER NOT NULL,
+	used    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS watch (
 	user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -141,6 +157,13 @@ CREATE TABLE IF NOT EXISTS history (
 	position   REAL NOT NULL DEFAULT 0,
 	duration   REAL NOT NULL DEFAULT 0,
 	finished   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS probes (
+	path    TEXT PRIMARY KEY,
+	size    INTEGER NOT NULL,
+	mod     INTEGER NOT NULL,
+	version INTEGER NOT NULL,
+	info    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_by_user ON history (user_id, ended DESC);
 CREATE INDEX IF NOT EXISTS history_by_item ON history (user_id, item_id, ended DESC);
@@ -275,6 +298,16 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	// Databases of earlier versions have no such column yet.
+	var has int
+	err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'used'`).Scan(&has)
+	if err == nil && has == 0 {
+		_, err = db.Exec(`ALTER TABLE sessions ADD COLUMN used INTEGER NOT NULL DEFAULT 0`)
+	}
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
 	return db, nil
 }
 
@@ -379,6 +412,16 @@ func (a *Auth) load() error {
 	} else if err != nil {
 		return err
 	}
+	key := ""
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key = 'link_key'`).Scan(&key); errors.Is(err, sql.ErrNoRows) {
+		key = randomHex(32)
+		if _, err := db.Exec(`INSERT INTO meta (key, value) VALUES ('link_key', ?)`, key); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	a.linkKey = []byte(key)
 	rows, err := db.Query(`SELECT id, name, hash, admin FROM users ORDER BY created, name`)
 	if err != nil {
 		return err
@@ -392,19 +435,19 @@ func (a *Auth) load() error {
 		a.users = append(a.users, u)
 	}
 	rows.Close()
-	rows, err = db.Query(`SELECT token, user_id, device, created FROM sessions`)
+	rows, err = db.Query(`SELECT token, user_id, device, created, used FROM sessions`)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var token string
-		var created int64
+		var created, used int64
 		s := &session{}
-		if err := rows.Scan(&token, &s.UserID, &s.Device, &created); err != nil {
+		if err := rows.Scan(&token, &s.UserID, &s.Device, &created, &used); err != nil {
 			rows.Close()
 			return err
 		}
-		s.Created = fromUnix(created)
+		s.Created, s.Used, s.noted = fromUnix(created), fromUnix(used), fromUnix(used)
 		a.sessions[token] = s
 	}
 	rows.Close()
@@ -545,8 +588,11 @@ func (a *Auth) SetUser(name, password string, admin bool) (*User, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	u := a.find(name)
-	if u == nil && len(password) < 4 {
-		return nil, errors.New("the password must be at least 4 characters long")
+	if u == nil && len(password) < minPassword {
+		return nil, errShortPassword
+	}
+	if u != nil && u.Admin && !admin && a.admins() < 2 {
+		return nil, errors.New("this is the only administrator: make another one first")
 	}
 	changed := User{Name: name, Admin: admin}
 	if u != nil {
@@ -569,6 +615,80 @@ func (a *Auth) SetUser(name, password string, admin bool) (*User, error) {
 	}
 	*u = changed
 	return u, nil
+}
+
+// admins counts the administrators. Locked by the caller.
+func (a *Auth) admins() int {
+	n := 0
+	for _, u := range a.users {
+		if u.Admin {
+			n++
+		}
+	}
+	return n
+}
+
+const minPassword = 4
+
+var errShortPassword = fmt.Errorf("the password must be at least %d characters long", minPassword)
+
+// EndSessions signs a user out everywhere but where the token keep is used.
+func (a *Auth) EndSessions(userID, keep string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for token, s := range a.sessions {
+		if s.UserID == userID && token != keep {
+			delete(a.sessions, token)
+		}
+	}
+	a.conn().Exec(`DELETE FROM sessions WHERE user_id = ? AND token <> ?`, userID, keep)
+}
+
+// deviceID names a login token without giving it away.
+func deviceID(token string) string {
+	sum := sha256.Sum256([]byte("device|" + token))
+	return hex.EncodeToString(sum[:8])
+}
+
+// Devices lists where a user is signed in, the latest used first; current is
+// the token of who asks.
+func (a *Auth) Devices(userID, current string) []Device {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []Device
+	for token, s := range a.sessions {
+		if s.UserID == userID {
+			out = append(out, Device{ID: deviceID(token), Name: s.Device, Created: s.Created, Used: s.Used, Current: token == current})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		x, y := out[i], out[j]
+		if x.Current != y.Current {
+			return x.Current
+		}
+		if !x.Used.Equal(y.Used) {
+			return x.Used.After(y.Used)
+		}
+		if !x.Created.Equal(y.Created) {
+			return x.Created.After(y.Created)
+		}
+		return x.ID < y.ID
+	})
+	return out
+}
+
+// EndDevice signs a user out on one device; false if there is none such.
+func (a *Auth) EndDevice(userID, id string) (name string, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for token, s := range a.sessions {
+		if s.UserID == userID && deviceID(token) == id {
+			delete(a.sessions, token)
+			a.conn().Exec(`DELETE FROM sessions WHERE token = ?`, token)
+			return s.Device, true
+		}
+	}
+	return "", false
 }
 
 // DeleteUser removes an account with its tokens, watch states and history;
@@ -608,7 +728,9 @@ func (a *Auth) DeleteUser(id string) error {
 func (a *Auth) Login(name, password, device string) (*User, string, error) {
 	a.mu.Lock()
 	u := a.find(name)
-	hash := "pbkdf2-sha256$1$AAAA$AAAA" // keeps the timing alike for unknown names
+	// An unknown name takes as long as a wrong password: the time of an
+	// answer must not tell which names exist.
+	hash := fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", pbkdf2Rounds, strings.Repeat("A", 22), strings.Repeat("A", 43))
 	if u != nil {
 		hash = u.Hash
 	}
@@ -617,10 +739,12 @@ func (a *Auth) Login(name, password, device string) (*User, string, error) {
 		return nil, "", errors.New("wrong user name or password")
 	}
 	token := randomHex(24)
-	s := &session{UserID: u.ID, Device: device, Created: time.Now()}
+	now := time.Now()
+	s := &session{UserID: u.ID, Device: device, Created: now, Used: now, noted: now}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, err := a.conn().Exec(`INSERT INTO sessions (token, user_id, device, created) VALUES (?, ?, ?, ?)`, token, s.UserID, s.Device, unixTime(s.Created)); err != nil {
+	if _, err := a.conn().Exec(`INSERT INTO sessions (token, user_id, device, created, used) VALUES (?, ?, ?, ?, ?)`,
+		token, s.UserID, s.Device, unixTime(s.Created), unixTime(s.Used)); err != nil {
 		return nil, "", err
 	}
 	a.sessions[token] = s
@@ -645,12 +769,70 @@ func (a *Auth) ByToken(token string) *User {
 	if s == nil {
 		return nil
 	}
+	// A film is a request every few seconds: the time goes to the database
+	// about once an hour.
+	s.Used = time.Now()
+	if s.Used.Sub(s.noted) > time.Hour {
+		s.noted = s.Used
+		a.conn().Exec(`UPDATE sessions SET used = ? WHERE token = ?`, unixTime(s.Used), token)
+	}
 	for _, u := range a.users {
 		if u.ID == s.UserID {
 			return u
 		}
 	}
 	return nil
+}
+
+// probes are the measurements of ffprobe kept from earlier (prober.keep).
+func (a *Auth) probes() map[string]probeInfo {
+	out := map[string]probeInfo{}
+	rows, err := a.conn().Query(`SELECT path, size, mod, info FROM probes WHERE version = ?`, probeVersion)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var job probeJob
+		var mod int64
+		var data string
+		var info probeInfo
+		if rows.Scan(&job.path, &job.size, &mod, &data) == nil && json.Unmarshal([]byte(data), &info) == nil {
+			job.mod = time.Unix(0, mod)
+			out[job.key()] = info
+		}
+	}
+	return out
+}
+
+func (a *Auth) saveProbe(job probeJob, info probeInfo) {
+	data, err := json.Marshal(info)
+	if err != nil {
+		return
+	}
+	// Only a convenience: when it cannot be written, the file is measured
+	// again after the next start.
+	a.conn().Exec(`INSERT OR REPLACE INTO probes (path, size, mod, version, info) VALUES (?, ?, ?, ?, ?)`,
+		job.path, job.size, job.mod.UnixNano(), probeVersion, string(data))
+}
+
+// pruneProbes forgets the measurements of files that are not there any more.
+func (a *Auth) pruneProbes(there map[string]bool) {
+	rows, err := a.conn().Query(`SELECT path FROM probes`)
+	if err != nil {
+		return
+	}
+	var gone []string
+	for rows.Next() {
+		var path string
+		if rows.Scan(&path) == nil && !there[path] {
+			gone = append(gone, path)
+		}
+	}
+	rows.Close() // before writing: there is one connection
+	for _, path := range gone {
+		a.conn().Exec(`DELETE FROM probes WHERE path = ?`, path)
+	}
 }
 
 func (a *Auth) Progress(userID, itemID string) Progress {
@@ -675,13 +857,20 @@ func (a *Auth) Update(userID, itemID string, change func(*Progress)) Progress {
 	if !a.known(userID) {
 		return p
 	}
-	if err := writeProgress(a.conn(), userID, itemID, &p); err != nil {
-		return p
-	}
 	if a.watched[userID] == nil {
 		a.watched[userID] = map[string]*Progress{}
 	}
-	a.watched[userID][itemID] = &p
+	ids := a.versions[itemID]
+	if ids == nil {
+		ids = []string{itemID}
+	}
+	for _, id := range ids {
+		if err := writeProgress(a.conn(), userID, id, &p); err != nil {
+			return p
+		}
+		c := p
+		a.watched[userID][id] = &c
+	}
 	return p
 }
 
@@ -715,7 +904,7 @@ func (a *Auth) Watch(userID string, v Viewing, position, duration float64) Progr
 
 // addToHistory continues the current sitting of the video, or starts one.
 // What was watched grows only by what was really played since the last
-// report: not by a pause, nor by a jump ahead.
+// report (at up to double speed): not by a pause, nor by a jump ahead.
 func (a *Auth) addToHistory(userID string, v Viewing, position, duration float64, finished bool) {
 	now := time.Now()
 	var id, ended int64
@@ -724,7 +913,7 @@ func (a *Auth) addToHistory(userID string, v Viewing, position, duration float64
 		userID, v.ItemID).Scan(&id, &ended, &lastPos, &watched)
 	if err == nil && now.Sub(fromUnix(ended)) < historySitting {
 		elapsed := now.Sub(fromUnix(ended)).Seconds()
-		if step := position - lastPos; step > 0 && step <= elapsed+10 {
+		if step := position - lastPos; step > 0 && step <= 2*elapsed+10 {
 			watched += step
 		}
 		a.conn().Exec(`UPDATE history SET ended = ?, position = ?, watched = ?, duration = ?, finished = finished OR ?,
@@ -837,5 +1026,10 @@ func (a *Auth) Moved(ids map[string]string) {
 	}
 	if tx.Commit() == nil {
 		a.loadWatched()
+		for _, to := range ids { // it may have become a version of another title
+			if group := a.versions[to]; group != nil {
+				a.shareMarks(group)
+			}
+		}
 	}
 }

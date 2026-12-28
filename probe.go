@@ -37,6 +37,10 @@ type streamInfo struct {
 	AspectRatio   string
 	TimeBase      string
 	ChannelLayout string
+
+	// How the picture is coded: "smpte2084" (HDR10, most Dolby Vision) and
+	// "arib-std-b67" (HLG) are the transfers of HDR.
+	Transfer, Primaries, Space string
 }
 
 // Interlaced reports video made of alternating fields (broadcast, DVD, some
@@ -98,6 +102,37 @@ type prober struct {
 	known  map[string]probeInfo // by path + size + mtime
 	queued map[string]bool
 	queue  chan probeJob
+	store  *Auth // where the measurements are kept between starts; may be nil
+}
+
+// probeVersion goes up when ffprobe is asked for more than before: what was
+// kept until then is measured again.
+const probeVersion = 1
+
+// keep makes the prober remember its measurements in the database, and
+// brings back those made before.
+func (p *prober) keep(a *Auth) {
+	known := a.probes()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.store = a
+	for key, info := range known {
+		p.known[key] = info
+	}
+}
+
+// learned remembers a measurement. A file ffprobe could not read is
+// remembered only until the server stops: it may have been a bad moment
+// of the disk.
+func (p *prober) learned(job probeJob, info probeInfo) {
+	p.mu.Lock()
+	p.known[job.key()] = info
+	delete(p.queued, job.key())
+	store := p.store
+	p.mu.Unlock()
+	if store != nil && len(info.Streams) > 0 {
+		store.saveProbe(job, info)
+	}
 }
 
 func newProber() *prober {
@@ -123,9 +158,7 @@ func (p *prober) now(path string, size int64, mod time.Time) probeInfo {
 		return info
 	}
 	info := p.probe(path)
-	p.mu.Lock()
-	p.known[probeJob{path, size, mod}.key()] = info
-	p.mu.Unlock()
+	p.learned(probeJob{path, size, mod}, info)
 	return info
 }
 
@@ -156,11 +189,7 @@ func (p *prober) request(path string, size int64, mod time.Time) {
 
 func (p *prober) work() {
 	for job := range p.queue {
-		info := p.probe(job.path)
-		p.mu.Lock()
-		p.known[job.key()] = info // an unreadable file is remembered too
-		delete(p.queued, job.key())
-		p.mu.Unlock()
+		p.learned(job, p.probe(job.path))
 	}
 }
 
@@ -168,7 +197,7 @@ func (p *prober) probe(path string) probeInfo {
 	var info probeInfo
 	out, err := exec.Command(p.tool, "-v", "error", "-show_entries",
 		"format=duration,bit_rate:stream=index,codec_type,codec_name,profile,level,width,height,channels,channel_layout,sample_rate,bit_rate,"+
-			"pix_fmt,avg_frame_rate,r_frame_rate,field_order,display_aspect_ratio,bits_per_raw_sample,refs,time_base:stream_tags=language,title:stream_disposition=default,forced",
+			"pix_fmt,avg_frame_rate,r_frame_rate,field_order,display_aspect_ratio,color_transfer,color_primaries,color_space,bits_per_raw_sample,refs,time_base:stream_tags=language,title:stream_disposition=default,forced",
 		"-of", "json", path).Output()
 	if err != nil {
 		return info
@@ -193,6 +222,9 @@ func (p *prober) probe(path string) probeInfo {
 			Fields   string `json:"field_order"`
 			Aspect   string `json:"display_aspect_ratio"`
 			Depth    string `json:"bits_per_raw_sample"`
+			Transfer string `json:"color_transfer"`
+			Primary  string `json:"color_primaries"`
+			Space    string `json:"color_space"`
 			TimeBase string `json:"time_base"`
 			Tags     struct {
 				Language string `json:"language"`
@@ -226,7 +258,8 @@ func (p *prober) probe(path string) probeInfo {
 			Language: s.Tags.Language, Title: s.Tags.Title, Width: s.Width, Height: s.Height,
 			Channels: s.Channels, Default: s.Disposition.Default == 1, Forced: s.Disposition.Forced == 1,
 			Level: s.Level, Refs: s.Refs, ChannelLayout: s.Layout, SampleRate: atoi(s.Rate), BitRate: atoi(s.BitRate),
-			PixelFormat: s.PixFmt, FrameRate: ratio(s.FPS), FieldOrder: s.Fields, FieldRate: ratio(s.RFPS), AspectRatio: s.Aspect, BitDepth: atoi(s.Depth), TimeBase: s.TimeBase})
+			PixelFormat: s.PixFmt, FrameRate: ratio(s.FPS), FieldOrder: s.Fields, FieldRate: ratio(s.RFPS), AspectRatio: s.Aspect, BitDepth: atoi(s.Depth), TimeBase: s.TimeBase,
+			Transfer: s.Transfer, Primaries: s.Primary, Space: s.Space})
 	}
 	if v := info.stream("video"); v != nil {
 		info.Width, info.Height = v.Width, v.Height

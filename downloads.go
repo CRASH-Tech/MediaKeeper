@@ -52,6 +52,7 @@ type Download struct {
 	Preset *preset   `json:"preset,omitempty"` // what it is, said before it finished
 	Root   string    `json:"root,omitempty"`   // the library folder chosen for it; "" goes by kind
 	Dir    string    `json:"dir,omitempty"`    // where it is downloaded: .incoming on the disk it goes to
+	Kept   bool      `json:"kept,omitempty"`   // it failed after it was downloaded: the files are there still
 	Moved  int       `json:"-"`                // while it is filed: videos moved into the library
 	Peers  int       `json:"-"`                // a torrent: the peers it is connected to
 	Seeds  int       `json:"-"`                // and how many of them have it all
@@ -80,9 +81,11 @@ type Downloads struct {
 
 	offUntil map[string]time.Time // sources that failed lately: not waited for again for a while
 
-	ariaOnce sync.Once
-	aria     *aria2
-	ariaErr  error
+	ariaMu sync.Mutex
+	aria   *aria2
+	closed bool // the server stops: aria2 is not started again
+
+	saveMu sync.Mutex // one writing of the list at a time
 }
 
 func NewDownloads(s *Server) *Downloads {
@@ -140,20 +143,37 @@ func (d *Downloads) folder() string {
 	return d.dir
 }
 
-func (d *Downloads) statePath() string { return filepath.Join(d.dir, "downloads.json") }
+const downloadsFile = "downloads.json"
+
+func (d *Downloads) statePath() string { return filepath.Join(d.dir, downloadsFile) }
 
 // load restores the list after a restart. Transfers do not survive one;
 // what had been downloaded completely and waits for a decision does.
 func (d *Downloads) load() {
-	data, err := os.ReadFile(d.statePath())
-	if err != nil || json.Unmarshal(data, &d.list) != nil {
-		return
-	}
+	d.mu.Lock()
+	d.list = readDownloads(d.dir)
+	known := map[string]bool{}
 	for _, dl := range d.list {
-		dl.dir = filepath.Join(d.dir, dl.ID)
-		if dl.Dir != "" {
-			dl.dir = dl.Dir
+		known[dl.ID] = true
+	}
+	// While another library folder was the first, the list was kept there.
+	var taken []string
+	for _, r := range d.s.libRoots() {
+		dir := filepath.Join(r.Path, incomingDir)
+		if dir == d.dir || !exists(filepath.Join(dir, downloadsFile)) {
+			continue
 		}
+		for _, dl := range readDownloads(dir) {
+			if !known[dl.ID] {
+				known[dl.ID] = true
+				dl.Dir = dl.dir
+				d.list = append(d.list, dl)
+			}
+		}
+		taken = append(taken, filepath.Join(dir, downloadsFile))
+	}
+	sort.SliceStable(d.list, func(i, j int) bool { return d.list[i].Added.Before(d.list[j].Added) })
+	for _, dl := range d.list {
 		switch dl.State {
 		case stateDownloading:
 			dl.State, dl.Error = stateError, "interrupted by a restart of the server"
@@ -163,15 +183,44 @@ func (d *Downloads) load() {
 			dl.Log = strings.TrimSpace(dl.Log + "\n(filing was interrupted by a restart of the server)")
 		}
 	}
+	d.mu.Unlock()
+	if len(taken) > 0 && d.save() == nil {
+		for _, path := range taken {
+			os.Remove(path)
+		}
+	}
 }
 
-func (d *Downloads) save() {
+// readDownloads reads the list kept in one .incoming folder.
+func readDownloads(dir string) []*Download {
+	var list []*Download
+	data, err := os.ReadFile(filepath.Join(dir, downloadsFile))
+	if err != nil || json.Unmarshal(data, &list) != nil {
+		return nil
+	}
+	for _, dl := range list {
+		dl.dir = firstNonEmpty(dl.Dir, filepath.Join(dir, dl.ID))
+	}
+	return list
+}
+
+func (d *Downloads) save() error {
+	if d.folder() == "" {
+		return errNoLibrary
+	}
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
 	d.mu.Lock()
 	data, _ := json.MarshalIndent(d.list, "", " ")
 	d.mu.Unlock()
-	if d.folder() != "" && os.MkdirAll(d.dir, 0o755) == nil {
-		os.WriteFile(d.statePath(), data, 0o644)
+	if err := os.MkdirAll(d.dir, 0o755); err != nil {
+		return err
 	}
+	tmp := d.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, d.statePath())
 }
 
 func (d *Downloads) Close() {
@@ -182,6 +231,9 @@ func (d *Downloads) Close() {
 		}
 	}
 	d.mu.Unlock()
+	d.ariaMu.Lock()
+	defer d.ariaMu.Unlock()
+	d.closed = true
 	if d.aria != nil {
 		d.aria.stop()
 	}
@@ -302,6 +354,28 @@ func (d *Downloads) fail(dl *Download, err error) {
 	d.save()
 }
 
+// keep is fail for a download that is complete, but could not be filed: the
+// files stay, and it can be tried again when what stood in the way is gone.
+func (d *Downloads) keep(dl *Download, err error, log string) {
+	d.s.log("download %q is downloaded, but not filed: %v", dl.Name, err)
+	d.set(dl, func() { dl.State, dl.Error, dl.Log, dl.Kept, dl.Speed = stateError, err.Error(), log, true, 0 })
+	d.save()
+}
+
+// retry files a kept download again.
+func (d *Downloads) retry(dl *Download) error {
+	d.mu.Lock()
+	if dl.busy || !dl.Kept {
+		d.mu.Unlock()
+		return errors.New("there is nothing to try again")
+	}
+	dl.busy, dl.Kept, dl.Error, dl.State = true, false, "", stateOrganizing
+	d.mu.Unlock()
+	d.save()
+	go d.organize(dl)
+	return nil
+}
+
 // Remove cancels a download and deletes whatever of it is still in
 // .incoming. Files already moved into the library stay there.
 func (d *Downloads) Remove(id string) error {
@@ -410,20 +484,42 @@ func (d *Downloads) fetchHTTP(ctx context.Context, dl *Download, link string) er
 	return nil
 }
 
-// aria2 starts the torrent engine on first use.
+// aria2 starts the torrent engine on first use, and again when it has died.
 func (d *Downloads) aria2() (*aria2, error) {
-	d.ariaOnce.Do(func() {
-		d.aria, d.ariaErr = startAria2(d.dir, func(line string) { d.s.log("aria2: %s", line) })
-		if d.ariaErr == nil {
-			d.s.log("aria2 started for torrents and magnet links")
-		}
-	})
-	return d.aria, d.ariaErr
+	d.ariaMu.Lock()
+	defer d.ariaMu.Unlock()
+	if d.closed {
+		return nil, errors.New("the server is stopping")
+	}
+	if d.aria != nil && !d.aria.gone() {
+		return d.aria, nil
+	}
+	aria, err := startAria2(d.dir, func(line string) { d.s.log("aria2: %s", line) })
+	if err != nil {
+		return nil, err
+	}
+	d.aria = aria
+	d.s.log("aria2 started for torrents and magnet links")
+	return aria, nil
 }
 
-// fetchTorrent downloads a magnet link, a link to a .torrent file or an
-// uploaded .torrent through aria2.
+var errAriaGone = errors.New("aria2c has stopped")
+
+// fetchTorrent downloads a torrent through aria2. If aria2 dies on the way it
+// is started again, and goes on from what has been downloaded.
 func (d *Downloads) fetchTorrent(ctx context.Context, dl *Download, source string, torrent []byte) error {
+	for attempt := 1; ; attempt++ {
+		err := d.followTorrent(ctx, dl, source, torrent)
+		if !errors.Is(err, errAriaGone) || attempt == 3 || ctx.Err() != nil {
+			return err
+		}
+		d.s.log("download %q: aria2 has stopped, starting it again", dl.Name)
+	}
+}
+
+// followTorrent gives a magnet link, a link to a .torrent file or an
+// uploaded .torrent to aria2 and waits for the end of the download.
+func (d *Downloads) followTorrent(ctx context.Context, dl *Download, source string, torrent []byte) error {
 	aria, err := d.aria2()
 	if err != nil {
 		return err
@@ -439,7 +535,7 @@ func (d *Downloads) fetchTorrent(ctx context.Context, dl *Download, source strin
 		return err
 	}
 	d.s.log("download %q: given to aria2 (gid %s), into %s", dl.Name, gid, dl.dir)
-	started, lastLog, described := time.Now(), time.Now(), false
+	started, lastLog, described, silent := time.Now(), time.Now(), false, 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -467,9 +563,17 @@ func (d *Downloads) fetchTorrent(ctx context.Context, dl *Download, source strin
 			} `json:"bittorrent"`
 		}
 		if err := aria.call(&st, "aria2.tellStatus", gid); err != nil {
+			if aria.gone() {
+				return errAriaGone
+			}
+			// Busy with a disk, it may miss a question or two.
+			if silent++; silent < 30 {
+				continue
+			}
 			d.s.log("download %q: aria2 does not answer: %v", dl.Name, err)
 			return err
 		}
+		silent = 0
 		// A magnet or a link to a .torrent first fetches the description of
 		// the torrent, then the real download follows under a new id.
 		if st.Status == "complete" && len(st.FollowedBy) > 0 {
@@ -546,6 +650,16 @@ type aria2 struct {
 	cmd    *exec.Cmd
 	url    string
 	secret string
+	exited chan struct{}
+}
+
+func (a *aria2) gone() bool {
+	select {
+	case <-a.exited:
+		return true
+	default:
+		return false
+	}
 }
 
 func startAria2(dir string, log func(string)) (*aria2, error) {
@@ -562,7 +676,7 @@ func startAria2(dir string, log func(string)) (*aria2, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	a := &aria2{url: fmt.Sprintf("http://127.0.0.1:%d/jsonrpc", port), secret: randomHex(16)}
+	a := &aria2{url: fmt.Sprintf("http://127.0.0.1:%d/jsonrpc", port), secret: randomHex(16), exited: make(chan struct{})}
 	a.cmd = exec.Command(tool, "--enable-rpc", "--rpc-listen-all=false", fmt.Sprintf("--rpc-listen-port=%d", port),
 		"--rpc-secret="+a.secret, "--dir="+dir, "--seed-time=0", "--follow-torrent=mem", "--bt-save-metadata=false",
 		"--file-allocation=none", "--allow-overwrite=true", "--max-concurrent-downloads=4",
@@ -594,8 +708,11 @@ func startAria2(dir string, log func(string)) (*aria2, error) {
 			}
 			log(line)
 		}
+		io.Copy(io.Discard, out)
+		a.cmd.Wait()
+		close(a.exited)
 	}()
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 100 && !a.gone(); i++ {
 		time.Sleep(100 * time.Millisecond)
 		if a.call(nil, "aria2.getVersion") == nil {
 			return a, nil
@@ -606,10 +723,8 @@ func startAria2(dir string, log func(string)) (*aria2, error) {
 }
 
 func (a *aria2) stop() {
-	if a.cmd.Process != nil {
-		a.cmd.Process.Kill()
-		a.cmd.Wait()
-	}
+	a.cmd.Process.Kill()
+	<-a.exited
 }
 
 func (a *aria2) call(result any, method string, params ...any) error {
@@ -679,23 +794,15 @@ func (d *Downloads) organize(dl *Download) {
 	d.set(dl, func() { dl.State, dl.Speed, dl.busy, dl.Moved, dl.ToMove = stateOrganizing, 0, true, 0, 0 })
 	defer d.set(dl, func() { dl.busy = false })
 
-	// Release samples only get in the way.
-	filepath.WalkDir(dl.dir, func(path string, e os.DirEntry, err error) error {
-		if err == nil && !e.IsDir() && videoExts[strings.ToLower(filepath.Ext(path))] && reSample.MatchString(e.Name()) {
-			if st, err := e.Info(); err == nil && st.Size() < 300<<20 {
-				os.Remove(path)
-			}
-		}
-		return nil
-	})
+	removeSamples(dl.dir)
 
 	var out bytes.Buffer
 	a, err := d.newApp(dl, &out)
 	if err == nil && len(a.files) == 0 {
-		err = errors.New("there are no video files in the download")
+		err = fmt.Errorf("there are no video files in the download; what came is in %s", dl.dir)
 	}
 	if err != nil {
-		d.fail(dl, err)
+		d.keep(dl, err, strings.TrimSpace(out.String()))
 		return
 	}
 	plan := &Plan{}
@@ -727,6 +834,33 @@ func (d *Downloads) organize(dl *Download) {
 		}
 	}
 	d.finish(dl, a, plan, &out)
+}
+
+// removeSamples deletes the samples of a release, which only get in the way:
+// small videos named so, next to a bigger one that is not. (A film may have
+// the word in its title.)
+func removeSamples(dir string) {
+	files, _ := Scan(dir)
+	size := func(f *MediaFile) int64 {
+		if st, err := os.Stat(f.Path); err == nil {
+			return st.Size()
+		}
+		return 0
+	}
+	largest := int64(0)
+	var samples []*MediaFile
+	for _, f := range files {
+		if reSample.MatchString(filepath.Base(f.Path)) {
+			samples = append(samples, f)
+		} else {
+			largest = max(largest, size(f))
+		}
+	}
+	for _, f := range samples {
+		if n := size(f); n < 300<<20 && n < largest {
+			os.Remove(f.Path)
+		}
+	}
 }
 
 // magnetName is the name a magnet link gives (dn=), "" for anything else.
@@ -885,8 +1019,10 @@ func (d *Downloads) plan(dl *Download, a *App, plan *Plan, u *Unit, m *Match, ou
 		fmt.Fprintf(out, "✓ %s → %s/%s\n", u.Title, showsFolder, withYear(m.Show.Title, m.Show.Year))
 		return
 	}
-	a.AddMovie(plan, u.Files[0], m.Movie)
-	fmt.Fprintf(out, "✓ %s → %s/%s\n", u.Files[0].Rel, moviesFolder, withYear(m.Movie.Title, m.Movie.Year))
+	a.AddMovie(plan, u.Files, m.Movie)
+	for _, f := range u.Files {
+		fmt.Fprintf(out, "✓ %s → %s/%s\n", f.Rel, moviesFolder, withYear(m.Movie.Title, m.Movie.Year))
+	}
 }
 
 // finish applies the plan and decides what the download is now: done, or
@@ -912,12 +1048,19 @@ func (d *Downloads) finish(dl *Download, a *App, plan *Plan, out *bytes.Buffer) 
 		}
 		d.set(dl, func() { dl.Filed = append(dl.Filed, filed...) })
 	}
-	left, _ := Scan(dl.dir)
+	left, err := Scan(dl.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
 	log := strings.TrimSpace(out.String())
 	for _, line := range strings.Split(log, "\n") { // what the organizer said, also in the server's log
 		if line = strings.TrimSpace(line); line != "" && (strings.HasPrefix(line, "✓") || strings.HasPrefix(line, "✗") || strings.HasPrefix(line, "(")) {
 			d.s.log("download %q: %s", dl.Name, line)
 		}
+	}
+	if err != nil { // not known to be empty: nothing is deleted
+		d.keep(dl, err, log)
+		return
 	}
 	if len(left) == 0 {
 		os.RemoveAll(dl.dir)
@@ -1009,7 +1152,10 @@ func (d *Downloads) searcher(out *bytes.Buffer) (*App, error) {
 // setPreset records what a running download is. The entry is loaded now,
 // so that a wrong ID is reported at once and the page can name the choice.
 func (d *Downloads) setPreset(dl *Download, req resolveRequest) error {
-	if dl.State != stateDownloading {
+	d.mu.Lock()
+	state := dl.State
+	d.mu.Unlock()
+	if state != stateDownloading {
 		return errors.New("the download has finished: choose for its files below")
 	}
 	var out bytes.Buffer
@@ -1102,6 +1248,14 @@ func (d *Downloads) resolve(dl *Download, req resolveRequest) error {
 
 // discard deletes the files of a waiting unit.
 func (d *Downloads) discard(dl *Download, key string) error {
+	d.mu.Lock()
+	if dl.busy {
+		d.mu.Unlock()
+		return errors.New("the files are being organized right now, try again in a moment")
+	}
+	dl.busy = true
+	d.mu.Unlock()
+	defer d.set(dl, func() { dl.busy = false })
 	var out bytes.Buffer
 	a, u, err := d.unit(dl, key, &out)
 	if err != nil {
@@ -1191,6 +1345,8 @@ func (d *Downloads) api(w http.ResponseWriter, r *http.Request, parts []string) 
 		if err = readJSON(r, &req); err == nil {
 			err = d.resolve(dl, req)
 		}
+	case action == "retry" && r.Method == http.MethodPost:
+		err = d.retry(dl)
 	case action == "discard" && r.Method == http.MethodPost:
 		var req struct{ Key string }
 		if err = readJSON(r, &req); err == nil {
@@ -1214,11 +1370,12 @@ func (d *Downloads) setRoot(dl *Download, root string) error {
 	}
 	d.mu.Lock()
 	state := dl.State
-	if state == stateDownloading || state == stateAttention {
+	open := state == stateDownloading || state == stateAttention || dl.Kept
+	if open {
 		dl.Root = root
 	}
 	d.mu.Unlock()
-	if state != stateDownloading && state != stateAttention {
+	if !open {
 		return errors.New("this download is filed already")
 	}
 	d.save()
@@ -1268,6 +1425,9 @@ func (d *Downloads) listJSON() []map[string]any {
 		if dl.Preset != nil {
 			m["preset"] = dl.Preset.Label
 		}
+		if dl.Kept {
+			m["kept"] = true
+		}
 		if dl.Root != "" {
 			m["root"] = dl.Root
 		}
@@ -1309,6 +1469,7 @@ func (d *Downloads) titles(files []string) []map[string]any {
 		if !wanted[it.Path] {
 			continue
 		}
+		it = it.main()
 		t := map[string]any{"id": it.ID, "kind": "movie", "title": it.Title, "localTitle": it.LocalTitle, "year": it.Year, "poster": it.Poster != ""}
 		if it.Kind == kindEpisode {
 			show := it.Show

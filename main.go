@@ -128,6 +128,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	debug := fs.Bool("debug", os.Getenv("MEDIAKEEPER_DEBUG") != "", "with -serve: log every request of the Jellyfin apps, and in full in jellyfin-debug.log next to the settings (also MEDIAKEEPER_DEBUG=1)")
 	hwFlag := fs.String("hwaccel", "", "with -serve: convert video on a graphics card: auto, vaapi, qsv, nvenc or none (default none; also MEDIAKEEPER_HWACCEL)")
+	tempFlag := fs.String("temp", "", "with -serve: the folder of converted video while it is watched (default: the system's temporary folder; also MEDIAKEEPER_TEMP)")
 	cacheFlag := fs.String("cache", "", "with -serve: the folder of screenshots and episode stills (default: .cache in the first library folder; also MEDIAKEEPER_CACHE)")
 	dbFlag := fs.String("db", "", "the database of settings, accounts, ratings, watchlists and history, or a folder for it (default: mediakeeper.db next to config.yaml; also MEDIAKEEPER_DB)")
 	configFlag := fs.String("config", "", "the folder of config.yaml and the database, or a .yaml file (default: next to the program; also MEDIAKEEPER_CONFIG)")
@@ -260,7 +261,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		sc := withDefaults(cfg).Server
 		o := ServerOptions{Auth: store, Locked: locked, Debug: *debug, Database: databasePath(*dbFlag, fileCfg.Server.Database), Config: cfg,
 			Roots: cfg.Libraries, Name: sc.Name, Port: sc.Port, DLNA: *sc.DLNA, Guests: *sc.Guests, NoTags: sc.NoTags,
-			Cache: sc.Cache, HWAccel: sc.HWAccel}
+			Cache: sc.Cache, Temp: sc.Temp, HWAccel: sc.HWAccel}
 		if cliRoots != nil {
 			o.Roots, locked["libraries"] = cliRoots, "the command line"
 		}
@@ -282,6 +283,9 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		}
 		if c := chosenPath(*cacheFlag, "MEDIAKEEPER_CACHE", ""); c != "" {
 			o.Cache, locked["server.cache"] = c, map[bool]string{true: "-cache", false: "MEDIAKEEPER_CACHE"}[*cacheFlag != ""]
+		}
+		if t := chosenPath(*tempFlag, "MEDIAKEEPER_TEMP", ""); t != "" {
+			o.Temp, locked["server.temp"] = t, map[bool]string{true: "-temp", false: "MEDIAKEEPER_TEMP"}[*tempFlag != ""]
 		}
 		if h := hwChoice(*hwFlag, ""); h != "" {
 			o.HWAccel, locked["server.hwaccel"] = h, map[bool]string{true: "-hwaccel", false: "MEDIAKEEPER_HWACCEL"}[*hwFlag != ""]
@@ -407,7 +411,9 @@ func (a *App) sourceName(key string) string {
 
 func (a *App) Run() error {
 	ui := a.ui
-	files, err := Scan(a.root)
+	files, err := scanRootNoting(Root{Path: a.root, Kind: a.kind}, func(_ string, err error) {
+		ui.Printf("%s\n", ui.Yellow("! passed over: "+err.Error()))
+	})
 	if err != nil {
 		return err
 	}
@@ -437,6 +443,8 @@ func (a *App) Run() error {
 		label := u.Files[0].Rel
 		if u.Kind == kindTV {
 			label = fmt.Sprintf("%s — %d episode(s)", u.Title, len(u.Files))
+		} else if n := len(u.Files); n > 1 {
+			label += fmt.Sprintf(" and %d more version(s)", n-1)
 		}
 		m, err := a.Identify(u)
 		if errors.Is(err, errQuit) {
@@ -460,7 +468,7 @@ func (a *App) Run() error {
 			ui.Printf("%s %s → %s %s\n", ui.Green("✓"), label,
 				withYear(m.Show.Title, m.Show.Year), ui.Dim("["+a.sourceName(m.Show.Source)+"]"))
 		default:
-			a.AddMovie(plan, u.Files[0], m.Movie)
+			a.AddMovie(plan, u.Files, m.Movie)
 			ui.Printf("%s %s → %s %s\n", ui.Green("✓"), label,
 				withYear(m.Movie.Title, m.Movie.Year), ui.Dim("["+a.sourceName(m.Movie.Source)+"]"))
 		}

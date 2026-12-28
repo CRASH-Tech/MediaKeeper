@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -72,7 +74,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusBadRequest, err)
 			return
 		}
-		u, token, err := s.login(r, req.Username, req.Password, "web")
+		u, token, err := s.login(r, req.Username, req.Password, browserName(r.UserAgent()))
 		if err != nil {
 			status := http.StatusUnauthorized
 			if err == errTooManyLogins {
@@ -192,7 +194,14 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusForbidden, errors.New("only an administrator can manage users"))
 			return
 		}
+		if arg(2) == "sessions" {
+			s.signOutAPI(w, r, u, arg(1))
+			return
+		}
 		s.usersAPI(w, r, u, arg(1))
+		return
+	case "sessions":
+		s.sessionsAPI(w, r, u, arg(1))
 		return
 	}
 
@@ -219,7 +228,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		} else {
 			http.NotFound(w, r)
 		}
-	case "item", "stream", "transcode", "subs", "progress":
+	case "item", "stream", "transcode", "subs", "progress", "link":
 		it := cat.items[arg(1)]
 		if it == nil {
 			apiError(w, http.StatusNotFound, errNotFound)
@@ -232,6 +241,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 			s.serveVideo(w, r, it, u.Name)
 		case "transcode":
 			s.transcode(w, r, it, u)
+		case "link":
+			s.linkAPI(w, r, it, u)
 		case "subs":
 			offset, _ := strconv.ParseFloat(r.URL.Query().Get("offset"), 64)
 			s.serveSubtitle(w, r, it, strings.TrimSuffix(arg(2), ".vtt"), offset)
@@ -261,6 +272,91 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// browserName says which browser signed in, for the list of devices:
+// "Safari on iPhone".
+func browserName(agent string) string {
+	find := func(names [][2]string) string {
+		for _, n := range names {
+			if strings.Contains(agent, n[0]) {
+				return n[1]
+			}
+		}
+		return ""
+	}
+	// In this order: most browsers claim to be the ones further down, too.
+	browser := find([][2]string{{"Edg", "Edge"}, {"OPR/", "Opera"}, {"YaBrowser", "Yandex Browser"}, {"SamsungBrowser", "Samsung Internet"},
+		{"Firefox", "Firefox"}, {"FxiOS", "Firefox"}, {"CriOS", "Chrome"}, {"Chrome", "Chrome"}, {"Safari", "Safari"}})
+	system := find([][2]string{{"iPhone", "iPhone"}, {"iPad", "iPad"}, {"Android", "Android"}, {"Windows", "Windows"},
+		{"Macintosh", "Mac"}, {"CrOS", "ChromeOS"}, {"Linux", "Linux"}})
+	switch {
+	case browser == "":
+		return "Web browser"
+	case system == "":
+		return browser
+	}
+	return browser + " on " + system
+}
+
+// sessionsAPI serves /api/sessions: where the user is signed in (GET), and
+// signing out there: DELETE with an ID, or without one everywhere but here.
+func (s *Server) sessionsAPI(w http.ResponseWriter, r *http.Request, u *User, id string) {
+	if u.Guest {
+		apiError(w, http.StatusForbidden, errors.New("sign in first"))
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && id == "":
+		list := []map[string]any{}
+		for _, d := range s.auth.Devices(u.ID, s.token(r)) {
+			name := d.Name
+			if name == "" || name == "web" { // as earlier versions called every browser
+				name = "Web browser"
+			}
+			entry := map[string]any{"id": d.ID, "name": name, "created": d.Created.Unix()}
+			if !d.Used.IsZero() {
+				entry["used"] = d.Used.Unix()
+			}
+			if d.Current {
+				entry["current"] = true
+			}
+			list = append(list, entry)
+		}
+		writeJSON(w, http.StatusOK, list)
+	case r.Method == http.MethodDelete && id == "":
+		s.auth.EndSessions(u.ID, s.token(r))
+		s.log("%s signed out on all other devices", u.Name)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	case r.Method == http.MethodDelete:
+		name, ok := s.auth.EndDevice(u.ID, id)
+		if !ok {
+			apiError(w, http.StatusNotFound, errors.New("this device is signed out already"))
+			return
+		}
+		s.log("%s signed out on another device (%s)", u.Name, name)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// signOutAPI serves DELETE /api/users/{id}/sessions: an administrator signs
+// a user out everywhere (themselves: everywhere but here).
+func (s *Server) signOutAPI(w http.ResponseWriter, r *http.Request, me *User, id string) {
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	for _, u := range s.auth.List() {
+		if u.ID == id {
+			s.auth.EndSessions(id, s.token(r))
+			s.log("%s signed %s out on all devices", me.Name, u.Name)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+	}
+	apiError(w, http.StatusNotFound, errors.New("no such user"))
+}
+
 func (s *Server) usersAPI(w http.ResponseWriter, r *http.Request, me *User, id string) {
 	switch r.Method {
 	case http.MethodGet:
@@ -274,6 +370,7 @@ func (s *Server) usersAPI(w http.ResponseWriter, r *http.Request, me *User, id s
 			apiError(w, http.StatusBadRequest, err)
 			return
 		}
+		req.Name = strings.TrimSpace(req.Name)
 		if strings.EqualFold(req.Name, me.Name) && !req.Admin {
 			apiError(w, http.StatusBadRequest, errors.New("you cannot take the administrator role from yourself"))
 			return
@@ -282,10 +379,19 @@ func (s *Server) usersAPI(w http.ResponseWriter, r *http.Request, me *User, id s
 		for _, other := range s.auth.List() {
 			existed = existed || strings.EqualFold(other.Name, req.Name)
 		}
+		if req.Password != "" && len(req.Password) < minPassword {
+			apiError(w, http.StatusBadRequest, errShortPassword)
+			return
+		}
 		u, err := s.auth.SetUser(req.Name, req.Password, req.Admin)
 		if err != nil {
 			apiError(w, http.StatusBadRequest, err)
 			return
+		}
+		if existed && req.Password != "" {
+			// Whoever knew the old password is signed out everywhere; the
+			// administrator changing their own stays signed in here.
+			s.auth.EndSessions(u.ID, s.token(r))
 		}
 		role := map[bool]string{true: "administrator", false: "viewer"}[u.Admin]
 		switch {
@@ -294,7 +400,7 @@ func (s *Server) usersAPI(w http.ResponseWriter, r *http.Request, me *User, id s
 		case req.Password != "":
 			s.log("%s changed the password of %s", me.Name, u.Name)
 		default:
-			s.log("%s made %s an %s", me.Name, u.Name, role)
+			s.log("%s made %s %s", me.Name, u.Name, map[bool]string{true: "an administrator", false: "a viewer"}[u.Admin])
 		}
 		writeJSON(w, http.StatusOK, userJSON(u))
 	case http.MethodDelete:
@@ -342,6 +448,17 @@ func (s *Server) itemJSON(it *CatItem, u *User, details bool) map[string]any {
 		}
 	} else {
 		m["poster"], m["backdrop"] = it.Poster != "", it.Backdrop != ""
+	}
+	if all := it.all(); len(all) > 1 {
+		if !details {
+			m["versions"] = len(all)
+		} else {
+			labels, list := s.versionLabels(it), make([]map[string]any, len(all))
+			for i, v := range all {
+				list[i] = map[string]any{"id": v.ID, "label": labels[i], "size": v.Size, "file": filepath.Base(v.Path)}
+			}
+			m["versions"] = list
+		}
 	}
 	if !details {
 		return m
@@ -505,6 +622,9 @@ func subtitleText(path string) (string, error) {
 		return "", err
 	}
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if len(data) >= 2 && (data[0] == 0xFF && data[1] == 0xFE || data[0] == 0xFE && data[1] == 0xFF) {
+		return utf16Text(data), nil
+	}
 	if utf8.Valid(data) {
 		return string(data), nil
 	}
@@ -515,15 +635,30 @@ func subtitleText(path string) (string, error) {
 			b.WriteByte(c)
 		case c >= 0xC0:
 			b.WriteRune(rune(c) - 0xC0 + 'А')
-		case c == 0xA8:
-			b.WriteRune('Ё')
-		case c == 0xB8:
-			b.WriteRune('ё')
 		default:
-			b.WriteRune('?')
+			b.WriteRune(cp1251[c-0x80])
 		}
 	}
 	return b.String(), nil
+}
+
+// cp1251 holds the characters 0x80–0xBF of Windows-1251: quotes, dashes and
+// the letters of other Cyrillic alphabets. (0x98 stands for nothing.)
+var cp1251 = []rune("ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\uFFFD™љ›њќћџ" +
+	"\u00A0ЎўЈ¤Ґ¦§Ё©Є«¬\u00AD®Ї°±Ііґµ¶·ё№є»јЅѕї")
+
+// utf16Text decodes UTF-16 that starts with a byte order mark, as Windows
+// programs save "Unicode" text.
+func utf16Text(data []byte) string {
+	var order binary.ByteOrder = binary.LittleEndian
+	if data[0] == 0xFE {
+		order = binary.BigEndian
+	}
+	units := make([]uint16, 0, len(data)/2)
+	for data = data[2:]; len(data) >= 2; data = data[2:] {
+		units = append(units, order.Uint16(data))
+	}
+	return string(utf16.Decode(units))
 }
 
 // subtitles serves an .srt file as WebVTT, the format browsers accept. The

@@ -44,6 +44,66 @@ const (
 	hlsResume           = 10 // ... and where it is let go again
 )
 
+// streamPrefix begins the names of the folders converted video is kept in
+// while it is watched. A server that crashed leaves them behind; the next
+// one deletes them. Another server on the machine may be using its own at
+// that moment, so a folder in use is touched every streamTouch, and only
+// those untouched for streamDead are taken for leftovers.
+const (
+	streamPrefix = "mediakeeper-stream-"
+	streamTouch  = time.Minute
+	streamDead   = 10 * time.Minute
+)
+
+// streamDir makes a folder for one stream.
+func (s *Server) streamDir() (string, error) {
+	root := s.tempRoot()
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(root, streamPrefix)
+}
+
+// streamAlive returns a function that, called often, marks the folder as in
+// use.
+func streamAlive(dir string) func() {
+	touched := time.Now()
+	return func() {
+		if now := time.Now(); now.Sub(touched) >= streamTouch {
+			touched = now
+			os.Chtimes(dir, now, now)
+		}
+	}
+}
+
+// sweepStreams deletes what servers that did not end properly left in the
+// folder of converted video.
+func (s *Server) sweepStreams() {
+	left := 0
+	sweep := func(root, prefix string, dead time.Duration) {
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+				continue
+			}
+			if st, err := e.Info(); err != nil || time.Since(st.ModTime()) < dead {
+				continue
+			}
+			if os.RemoveAll(filepath.Join(root, e.Name())) == nil {
+				left++
+			}
+		}
+	}
+	sweep(s.tempRoot(), streamPrefix, streamDead)
+	// Earlier versions did not touch their folders: a day is longer than
+	// any film.
+	sweep(os.TempDir(), "mediakeeper-hls-", 24*time.Hour)
+	sweep(os.TempDir(), "mediakeeper-vod-", 24*time.Hour)
+	if left > 0 {
+		s.log("deleted converted video left behind by an earlier run: %d folder(s)", left)
+	}
+}
+
 type hlsSession struct {
 	id, dir, user string
 	cmd           *exec.Cmd
@@ -69,6 +129,7 @@ type hlsManager struct {
 	mu       sync.Mutex
 	sessions map[string]*hlsSession
 	vods     map[string]*vodSession // whole-film conversions (vod.go)
+	linkMu   sync.Mutex             // held while a link's conversion starts (links.go)
 }
 
 func newHLSManager(s *Server) *hlsManager {
@@ -78,7 +139,7 @@ func newHLSManager(s *Server) *hlsManager {
 // start launches a conversion of the video from the given second. A user
 // watches one converted video at a time: their earlier sessions are ended,
 // which is also what a seek amounts to.
-func (m *hlsManager) start(it *CatItem, user *User, from float64, audio, burn int) (*hlsSession, error) {
+func (m *hlsManager) start(it *CatItem, user *User, from float64, o convertOptions) (*hlsSession, error) {
 	s := m.s
 	if s.ffmpeg == "" {
 		return nil, errors.New("ffmpeg is not installed on the server")
@@ -97,12 +158,13 @@ func (m *hlsManager) start(it *CatItem, user *User, from float64, audio, burn in
 	if !s.takeSlot(context.Background()) {
 		return nil, errBusyConverting
 	}
-	dir, err := os.MkdirTemp("", "mediakeeper-hls-")
+	dir, err := s.streamDir()
 	if err != nil {
 		<-s.transcodes
 		return nil, err
 	}
-	conv := s.convertArgs(it, convertOptions{audio: audio, hls: true, burn: burn})
+	o.hls = true
+	conv := s.convertArgs(it, o)
 	copied := conv.copied
 	args := append([]string{"-nostdin", "-v", "error"}, conv.input...)
 	if from > 0 {
@@ -146,7 +208,9 @@ var errBusyConverting = errors.New("the server is busy converting other videos")
 func (m *hlsManager) watch(sess *hlsSession) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
+	alive := streamAlive(sess.dir)
 	for range tick.C {
+		alive()
 		sess.mu.Lock()
 		idle, asked, stopped := time.Since(sess.last), sess.lastSeg, sess.stopped
 		sess.mu.Unlock()
@@ -233,7 +297,7 @@ func (m *hlsManager) api(w http.ResponseWriter, r *http.Request, u *User, parts 
 		if req.Burn != nil {
 			burn = *req.Burn
 		}
-		sess, err := m.start(it, u, req.Start, req.Audio, burn)
+		sess, err := m.start(it, u, req.Start, convertOptions{audio: req.Audio, burn: burn})
 		if err != nil {
 			status := http.StatusInternalServerError
 			if err == errBusyConverting {

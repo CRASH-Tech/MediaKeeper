@@ -58,6 +58,9 @@ library, and then serves it to every screen in the house.
 - Renames to `Movies/Title (Year)/Title (Year).mkv` and
   `Shows/Series (Year)/Season 01/Series S01E01 - Episode.mkv`; subtitles and
   other files with the same name follow the video.
+- Keeps **several versions** of a movie or an episode — 1080p and 4K, a
+  director's cut — as one title: `Title (Year) - 2160p HDR.mkv` next to
+  `Title (Year).mkv`.
 - Writes Kodi/Jellyfin `.nfo` files, `poster.jpg`, `backdrop.jpg`, season
   posters and episode stills, and embeds the title, plot, genres and cover
   into MKV and MP4 files.
@@ -208,7 +211,8 @@ media/                                      media/
 
 Good to know:
 
-- **Nothing is overwritten.** If the target name is taken, the file stays
+- **Nothing is overwritten.** Another file of a movie that is there already is
+  filed next to it as a version (see below); the same file once more stays
   where it is and the plan says so.
 - **Described files are left alone.** A video that already has an `.nfo`
   (from MediaKeeper, Jellyfin, Kodi or written by hand) is not renamed or
@@ -219,6 +223,33 @@ Good to know:
 - **`-undo`** restores names and folders and removes what the run created.
   Tags written into files cannot be undone — use `-no-tags` while trying it
   out. `-yes` runs without questions (unclear files are skipped), for cron.
+
+### Several versions of a title
+
+Several files of one movie, or of one episode, are versions of one title:
+
+```
+Movies/Iron Man (2008)/Iron Man (2008) - 1080p WEB-DL.mkv
+Movies/Iron Man (2008)/Iron Man (2008) - 2160p HDR Remux.mkv
+Shows/Lost (2004)/Season 01/Lost S01E01 - Pilot - 720p.mkv
+```
+
+- **The label** is taken from the release name: the cut (Director's Cut,
+  Extended, IMAX…), the resolution, HDR and the source. If the name says
+  nothing, the size of the picture is measured with ffprobe, or it becomes
+  `Version 2`. A label you gave a file in the folder of its movie is kept:
+  `Iron Man (2008) - my cut.mkv`.
+- **Files that belong together** have the same number in the catalogue, in any
+  library folder, or the same title and year in one folder; episodes, the same
+  number in the same series. Parts of a film cut in two (`cd1`, `cd2`) are not
+  versions. The same series in two library folders is shown as two series.
+- **One title everywhere**: the web interface offers the choice of the version
+  on the movie's page and in the player, which goes on from the same moment;
+  Jellyfin apps get it as their own version choice; DLNA lists every file with
+  its label. The watched state, the place, ratings and notes are shared.
+- **Edits** — description, artwork, a new name, another identity — go to all
+  versions. A file that turns out to be another movie is told apart under
+  **Edit → Versions**.
 
 ### Several library folders
 
@@ -264,8 +295,11 @@ reverse proxy with TLS (Caddy, nginx, Traefik).
   everything else in the library that shares it; a collection page lists a
   film series in release order. Movies get eight screenshots; episodes get
   stills.
+- **Versions**: a movie with several files has a choice next to **Play**,
+  remembered in the browser, and one in the player.
 - **My**: what you are watching (**Continue**), your **Watchlist**,
-  **History** (every sitting by day, with the time really watched), titles you
+  **History** (every sitting by day, with the time really watched and a button
+  to go on from where it stopped), titles you
   **Rated** and your **Favorites**. Ratings use half-stars; notes are private.
 - **Editing** (administrators): the description, poster, backdrop, season
   posters and episodes of any title, written back into the `.nfo` and the
@@ -297,8 +331,12 @@ How it works and what to expect:
   and codecs its player supports. Files it supports are sent as they are;
   others (Matroska for the Apple TV player, for example) are converted to
   HLS on the fly — H.264 is copied when possible, audio becomes AAC — with
-  the whole film in the playlist, so seeking works anywhere.
-- **Subtitles.** Text tracks and `.srt` files are offered to the app; picture
+  the whole film in the playlist, so seeking works anywhere. The limits an
+  app states are kept to as well: the profile, level, bit depth or number of
+  channels its player takes, and the **maximum bitrate** set in the app — a
+  file above it is converted to fit.
+- **Versions** of a title are its media sources: the app shows its own choice.
+- **Subtitles.** Text tracks and subtitle files are offered to the app; picture
   subtitles (PGS, DVD) that its player cannot draw are burned into the video.
 - **Native apps only.** The official *Jellyfin for Android/iOS* and *Jellyfin
   Media Player* are wrappers around Jellyfin's own web client, which
@@ -317,6 +355,12 @@ without transcoding.
 DLNA has no logins: anyone on the local network can browse and watch. Turn it
 off under **Settings → Server** or with `-dlna=false`. The firewall has to
 allow the HTTP port (8200/tcp) and 1900/udp.
+
+Requests from outside the local network, and those a reverse proxy passes on,
+are refused, so a server reachable from the internet does not give the
+library away this way. One case the server cannot see: with Docker's bridge
+network and a mapped port, every request appears to come from Docker itself.
+Turn DLNA off there; it is not found without `network_mode: host` anyway.
 
 ### Downloads
 
@@ -339,7 +383,10 @@ are only numbered (`01.avi`, `Серия 5.mkv`) become its episodes.
 
 When MediaKeeper is not sure, the download is marked **Needs you** and shows
 the candidates from all catalogues; you can also search by another title or
-paste an IMDb link.
+paste an IMDb link. If filing fails (the disk is full, there is no video in
+it), what was downloaded is kept: **Try again** files it once more. Another
+version of a movie you have is filed next to it; the same file again waits for
+your decision.
 While a download is still running, **Say what it is…** decides the title in
 advance. Downloads in progress are kept in `.incoming` inside the chosen
 library folder (the first one when the choice is automatic).
@@ -358,19 +405,57 @@ accounts are added under **Settings → Users**; the same name and password
 work in Jellyfin apps. The Jellyfin API always needs an account. Passwords
 are stored as salted PBKDF2 hashes.
 
+**My → Devices** lists the browsers and apps where you are signed in, with
+when each was last used, and signs you out there. An administrator can sign a
+user out everywhere under **Settings → Users**.
+
 ### Playback and transcoding
 
 The web player sends a file as it is when the browser can play it
 (MP4/WebM/Matroska with H.264, VP9 or AV1 and AAC, MP3 or Opus). Anything
 else is converted by ffmpeg while it plays: Safari gets HLS, other browsers a
 stream. At most two conversions run at a time. The player has its own
-controls (seeking, audio tracks, subtitles, picture in picture, full screen)
-and remembers the position for each user; a series continues with the next
-episode.
+controls, the same for every video: seeking, subtitles, audio tracks, speed,
+picture in picture, full screen. It remembers the position for each user, also
+when the tab is simply closed; a series continues with the next episode without
+leaving full screen.
 
-**Subtitles**: text tracks inside the file (SubRip, ASS) and `.srt` files
-next to it are shown over any stream. Picture subtitles (Blu-ray PGS, DVD)
+| Key | |
+|---|---|
+| Space, K | play, pause |
+| ← →, J L | 10 seconds back, ahead |
+| 0–9 | to 0 %, 10 % … 90 % of the video |
+| ↑ ↓, M | volume, sound off |
+| F, C, N | full screen, subtitles, next episode |
+
+On a touch screen a tap shows or hides the controls; two taps on the left or on
+the right skip 10 seconds, in the middle they pause.
+
+**Links for other players**: the **Links** button of a movie or an episode, and
+the one in the player, give two full addresses — of the file as it is, and of
+the same video converted to HLS (H.264 and AAC, with the audio track you
+choose). They open in VLC, mpv, Infuse or a browser without signing in.
+Whoever has a link can watch that one video, and nothing else, for 7 days;
+changing your password cancels all your links. What is watched by a link does
+not go into your history. Renaming the file ends its links.
+
+**HDR** (HDR10, HLG) is turned into ordinary colours when a video is
+converted, and in screenshots; without that it looks grey and washed out. On
+the processor such a video is made at most 1600 pixels wide, and 4K still
+takes a fast one. With hardware transcoding the card encodes, but the colours
+are changed on the processor too. A video played as it is stays HDR.
+
+**Subtitles**: text tracks inside the file (SubRip, ASS) and `.srt`, `.ass`,
+`.ssa` and `.vtt` files next to it are shown over any stream; of ASS only the
+text is shown, not its fonts and places. Picture subtitles (Blu-ray PGS, DVD)
 are burned into a converted stream. The chosen language is remembered.
+
+**Temporary files**: converted video is kept in the system's temporary folder
+while it is watched. For Jellyfin apps only the part around the viewer is
+kept; Safari keeps everything from where you started, up to the size of the
+film, because it seeks back in it. If that folder is small or in memory,
+choose another one under **Settings → Server** (or `-temp`). What a crash
+leaves behind is deleted by the next start.
 
 **Hardware transcoding** moves the heavy work (HEVC, 10-bit, interlaced
 video) to a graphics card:
@@ -402,7 +487,7 @@ and DLNA need a restart, and the page says so.
 |---|---|
 | Library | library folders and what each holds (movies, series, both), their order; downloading missing artwork for the whole library |
 | Descriptions | TMDB, OMDb and Kinopoisk API keys, language, sources and their order, a TMDB mirror |
-| Server | name, port, watching without signing in, DLNA, tags in downloaded files, hardware transcoding, screenshot folder, database location |
+| Server | name, port, watching without signing in, DLNA, tags in downloaded files, hardware transcoding, folders of screenshots and of converted video, database location |
 | Users | accounts and roles |
 
 **Command-line flags and environment variables take precedence** over the
@@ -417,6 +502,7 @@ defaults.
 | `MEDIAKEEPER_CONFIG` | Folder for `config.yaml` and the database (or a path to a `.yaml` file) | next to the program; `/config` in Docker |
 | `MEDIAKEEPER_DB` | The database file (or a folder for `mediakeeper.db`) | `mediakeeper.db` next to `config.yaml` |
 | `MEDIAKEEPER_CACHE` | Folder for screenshots, episode stills and extracted subtitles | `.cache` in the first library folder |
+| `MEDIAKEEPER_TEMP` | Folder for converted video while it is watched | the system's temporary folder |
 | `MEDIAKEEPER_HWACCEL` | Hardware transcoding: `none`, `auto`, `vaapi[:device]`, `qsv`, `nvenc` | `none` |
 | `MEDIAKEEPER_ADMIN` | Name of the administrator made from `MEDIAKEEPER_ADMIN_PASSWORD` | `admin` |
 | `MEDIAKEEPER_ADMIN_PASSWORD` | Creates that administrator at start, or resets their password | — |
@@ -457,6 +543,7 @@ current directory.
 | `-guests=false` | With `-serve`: require signing in to watch in the web interface |
 | `-hwaccel WAY` | With `-serve`: hardware transcoding (see above) |
 | `-cache DIR` | With `-serve`: folder for screenshots and stills |
+| `-temp DIR` | With `-serve`: folder for converted video while it is watched |
 | `-db FILE` | The database file (or a folder for it) |
 | `-config DIR` | Folder for `config.yaml` and the database (or a `.yaml` file) |
 | `-debug` | With `-serve`: log Jellyfin requests in full |
@@ -503,6 +590,7 @@ server:
   no_tags: false                      # do not tag downloaded files
   hwaccel: auto                       # none, auto, vaapi, qsv, nvenc
   cache: /var/cache/mediakeeper       # screenshots and stills
+  temp: /var/tmp/mediakeeper          # converted video while it is watched
   database: /var/lib/mediakeeper/mediakeeper.db   # stays in the file
 ```
 
@@ -513,6 +601,7 @@ server:
 | `mediakeeper.db` — settings, accounts, progress, ratings, history | next to the program; `~/.config/mediakeeper/` if that folder is not writable; `/config` in Docker |
 | `config.yaml` | in the same folder (only when needed, see above) |
 | Screenshots, stills, extracted subtitles | `.cache/` in the first library folder |
+| Converted video being watched | `mediakeeper-stream-*` in the system's temporary folder |
 | Downloads in progress | `.incoming/` in the first library folder |
 | Undo journals | `.mediakeeper/` in each library folder |
 | `.nfo`, `poster.jpg`, `backdrop.jpg`, `seasonNN-poster.jpg`, `*-thumb.jpg` | next to the videos, the Jellyfin/Kodi way |

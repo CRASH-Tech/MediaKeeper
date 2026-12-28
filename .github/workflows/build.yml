@@ -5,7 +5,7 @@ name: build
 # the Docker image to Docker Hub.
 on:
   push:
-    branches: [main]
+    branches: [master]
     tags: ["v*"]
   pull_request:
 
@@ -30,7 +30,23 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
-      - run: go test ./...
+      - run: go test -race ./...
+
+  # Apart from the tests, and nothing waits for it: a weakness published in
+  # Go or a dependency, or a new rule of the linter, must not hold up a
+  # release.
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: govulncheck
+        if: always()
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   binaries:
     needs: test

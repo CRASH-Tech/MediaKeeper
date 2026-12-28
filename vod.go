@@ -43,8 +43,7 @@ import (
 type vodSession struct {
 	id, dir, user string
 	item          *CatItem
-	audio         int
-	burn          int       // a picture subtitle track burned in, or -1
+	options       convertOptions
 	hw            string    // the graphics card of the running ffmpeg, "" for the processor
 	cuts          []float64 // where each segment begins; the last one ends at duration
 	duration      float64
@@ -56,9 +55,13 @@ type vodSession struct {
 	exited  chan struct{}
 	stderr  *bytes.Buffer
 	runFrom int // the first segment of the running ffmpeg
-	done    map[int]bool
-	listed  int64 // how much of the run's segment list has been read
+	runTo   int // the last one it has finished; runFrom-1 while there is none
+	runs    int
+	runDir  string         // its folder: runs do not write over each other's segments
+	done    map[int]string // the files of the finished segments, of all runs
+	listed  int64          // how much of the run's segment list has been read
 	last    time.Time
+	idle    time.Duration // nobody asking for this long ends it
 	lastSeg int
 	paused  bool
 	stopped bool
@@ -95,7 +98,8 @@ const vodSeekMargin = 0.5
 
 // startVOD prepares a whole-film conversion of a video from a moment, or
 // says why it cannot (the caller falls back to the growing playlist).
-func (m *hlsManager) startVOD(it *CatItem, user *User, from float64, audio, burn int) (*vodSession, error) {
+func (m *hlsManager) startVOD(it *CatItem, user *User, from float64, o convertOptions) (*vodSession, error) {
+	o.hls = true
 	s := m.s
 	if s.ffmpeg == "" {
 		return nil, errors.New("ffmpeg is not installed on the server")
@@ -105,7 +109,7 @@ func (m *hlsManager) startVOD(it *CatItem, user *User, from float64, audio, burn
 	if duration <= 0 {
 		return nil, errors.New("the length of the video is unknown")
 	}
-	copied := s.convertArgs(it, convertOptions{audio: audio, hls: true, burn: burn}).copied
+	copied := s.convertArgs(it, o).copied
 	var keyframes []float64
 	if copied {
 		var err error
@@ -140,13 +144,13 @@ func (m *hlsManager) startVOD(it *CatItem, user *User, from float64, audio, burn
 	if !s.takeSlot(context.Background()) {
 		return nil, errBusyConverting
 	}
-	dir, err := os.MkdirTemp("", "mediakeeper-vod-")
+	dir, err := s.streamDir()
 	if err != nil {
 		<-s.transcodes
 		return nil, err
 	}
-	v := &vodSession{id: randomHex(12), dir: dir, user: user.ID, item: it, audio: audio, burn: burn, duration: duration,
-		cuts: vodCuts(keyframes, duration), copied: copied, m: m, done: map[int]bool{}, last: time.Now()}
+	v := &vodSession{id: randomHex(12), dir: dir, user: user.ID, item: it, options: o, duration: duration,
+		cuts: vodCuts(keyframes, duration), copied: copied, m: m, done: map[int]string{}, last: time.Now(), idle: hlsIdle}
 	m.mu.Lock()
 	m.vods[v.id] = v
 	m.mu.Unlock()
@@ -188,7 +192,7 @@ func (v *vodSession) run(n int) error {
 	// A re-encoded track gets a key frame every hlsSegmentSeconds counted
 	// from where the run starts (ffmpeg's t is the run's own clock, even
 	// with -copyts); runs start on that grid, so all of them agree.
-	conv := s.convertArgs(v.item, convertOptions{audio: v.audio, hls: true, burn: v.burn})
+	conv := s.convertArgs(v.item, v.options)
 	args := append([]string{"-nostdin", "-v", "error", "-copyts"}, conv.input...)
 	if from > 0 {
 		start := from // a re-encoded track starts at the very moment
@@ -203,7 +207,12 @@ func (v *vodSession) run(n int) error {
 	for _, c := range v.cuts[n+1:] {
 		times = append(times, strconv.FormatFloat(c, 'f', 3, 64))
 	}
-	list := filepath.Join(v.dir, fmt.Sprintf("run%05d.csv", n))
+	v.runs++
+	dir := filepath.Join(v.dir, fmt.Sprintf("run%d", v.runs))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return err
+	}
+	list := filepath.Join(dir, "list.csv")
 	args = append(args, "-muxdelay", "0", "-muxpreload", "0",
 		"-f", "segment", "-segment_format", "mpegts", "-segment_start_number", strconv.Itoa(n),
 		"-segment_list", list, "-segment_list_type", "csv", "-segment_list_flags", "+live")
@@ -212,7 +221,7 @@ func (v *vodSession) run(n int) error {
 	} else {
 		args = append(args, "-segment_time", "100000")
 	}
-	args = append(args, filepath.Join(v.dir, "seg%05d.ts"))
+	args = append(args, filepath.Join(dir, "seg%05d.ts"))
 	cmd := exec.Command(s.ffmpeg, args...)
 	stderr := &bytes.Buffer{}
 	cmd.Stderr = stderr
@@ -221,7 +230,8 @@ func (v *vodSession) run(n int) error {
 	}
 	exited := make(chan struct{})
 	go func() { cmd.Wait(); close(exited) }()
-	v.cmd, v.exited, v.stderr, v.runFrom, v.listed, v.paused, v.hw = cmd, exited, stderr, n, 0, false, conv.hw
+	v.cmd, v.exited, v.stderr, v.listed, v.paused, v.hw = cmd, exited, stderr, 0, false, conv.hw
+	v.runFrom, v.runTo, v.runDir = n, n-1, dir
 	return nil
 }
 
@@ -233,15 +243,46 @@ func (v *vodSession) kill() {
 	v.cmd.Process.Kill() // ends a paused process too
 	<-v.exited
 	v.cmd = nil
+	// The segment it was in the middle of is of no use to anybody.
+	kept := map[string]bool{}
+	for _, path := range v.done {
+		kept[path] = true
+	}
+	segments, _ := filepath.Glob(filepath.Join(v.runDir, "seg*.ts"))
+	for _, path := range segments {
+		if !kept[path] {
+			os.Remove(path)
+		}
+	}
+}
+
+// Finished segments are kept this far around the one watched last: six
+// minutes to jump back in at once. Anything further is made again if the
+// viewer returns to it, so that a whole film does not pile up in the
+// temporary folder.
+const (
+	vodKeepBehind = 60
+	vodKeepAhead  = 60 // more than hlsAhead: a jump back leaves segments ahead
+)
+
+// tidy deletes the segments far from the viewer. Locked by the caller.
+func (v *vodSession) tidy() {
+	for n, path := range v.done {
+		if n < v.lastSeg-vodKeepBehind || n > v.lastSeg+vodKeepAhead {
+			os.Remove(path)
+			delete(v.done, n)
+		}
+	}
 }
 
 // refresh reads which segments the running ffmpeg has finished: its list
-// gets a line for each. Locked by the caller.
+// gets a line for each. Where it reaches what an earlier run has made (the
+// viewer had been further ahead), it is ended. Locked by the caller.
 func (v *vodSession) refresh() {
 	if v.cmd == nil {
 		return
 	}
-	f, err := os.Open(filepath.Join(v.dir, fmt.Sprintf("run%05d.csv", v.runFrom)))
+	f, err := os.Open(filepath.Join(v.runDir, "list.csv"))
 	if err != nil {
 		return
 	}
@@ -256,24 +297,20 @@ func (v *vodSession) refresh() {
 		v.listed += int64(len(line))
 		name, _, _ := strings.Cut(strings.TrimSpace(line), ",")
 		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "seg"), ".ts")); err == nil {
-			v.done[n] = true
+			if v.done[n] == "" {
+				v.done[n] = filepath.Join(v.runDir, name)
+			}
+			v.runTo = max(v.runTo, n)
 		}
 	}
-}
-
-// produced is the highest segment of the current run that is finished.
-func (v *vodSession) produced() int {
-	n := v.runFrom - 1
-	for v.done[n+1] {
-		n++
+	if v.runTo >= v.runFrom && v.done[v.runTo+1] != "" {
+		v.kill()
 	}
-	return n
 }
 
 // segment waits until segment n is there, starting ffmpeg at it when the
 // running one would not get there soon.
 func (v *vodSession) segment(r *http.Request, n int) (string, error) {
-	path := filepath.Join(v.dir, fmt.Sprintf("seg%05d.ts", n))
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		v.mu.Lock()
@@ -283,12 +320,14 @@ func (v *vodSession) segment(r *http.Request, n int) (string, error) {
 		}
 		v.last = time.Now()
 		v.refresh()
-		if v.done[n] {
+		if path := v.done[n]; path != "" {
 			v.lastSeg = n
 			v.mu.Unlock()
 			return path, nil
 		}
-		ahead := v.cmd != nil && n >= v.runFrom && n <= v.produced()+4
+		// (What the running one has made already and is not there was deleted
+		// by tidy: it takes a new run.)
+		ahead := v.cmd != nil && n > v.runTo && n <= v.runTo+4
 		if v.cmd != nil && ahead {
 			select {
 			case <-v.exited: // finished or failed before getting there
@@ -313,9 +352,13 @@ func (v *vodSession) segment(r *http.Request, n int) (string, error) {
 			return "", r.Context().Err()
 		case <-exited:
 			v.mu.Lock()
+			if v.cmd == nil || v.exited != exited { // ended for another start, not by itself
+				v.mu.Unlock()
+				continue
+			}
 			v.refresh()
-			ok, hw := v.done[n], v.hw
-			if !ok && hw != "" && v.cmd != nil {
+			ok, hw := v.done[n] != "", v.hw
+			if !ok && hw != "" {
 				// The card could not do this file: once more on the processor.
 				v.m.s.hwGaveUp(v.item.Path, lastLine(stderr.String()))
 				err := v.run(n)
@@ -342,20 +385,23 @@ func (v *vodSession) segment(r *http.Request, n int) (string, error) {
 func (v *vodSession) watch() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	alive := streamAlive(v.dir)
 	for range tick.C {
+		alive()
 		v.mu.Lock()
 		if v.stopped {
 			v.mu.Unlock()
 			return
 		}
-		if time.Since(v.last) > hlsIdle {
+		if time.Since(v.last) > v.idle {
 			v.mu.Unlock()
 			v.stop()
 			return
 		}
 		v.refresh()
+		v.tidy()
 		if v.cmd != nil {
-			ahead := v.produced() - v.lastSeg
+			ahead := v.runTo - v.lastSeg
 			if ahead > hlsAhead && !v.paused {
 				v.paused = pauseProcess(v.cmd.Process, true)
 			} else if ahead < hlsResume && v.paused {

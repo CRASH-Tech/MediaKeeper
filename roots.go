@@ -54,7 +54,7 @@ func (r *Root) UnmarshalYAML(node *yaml.Node) error {
 		return nil
 	}
 	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("line %d: a library folder is a path, or path: and kind:", node.Line)
+		return fmt.Errorf("line %d: a library folder is a path, or a path with a kind", node.Line)
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
@@ -173,19 +173,12 @@ func keyed(roots []Root) []Root {
 	return out
 }
 
-// newRootKey is the key of a folder added to the library: none when it is
-// the first of a new library, else its path.
-func newRootKey(existing []Root, path string) string {
-	if len(existing) == 0 {
-		return ""
-	}
-	return path + "\x00"
-}
-
 // scanRoot scans one folder of the library. In a folder of movies nothing
 // is taken for an episode, whatever its name looks like.
-func scanRoot(r Root) ([]*MediaFile, error) {
-	files, err := Scan(r.Path)
+func scanRoot(r Root) ([]*MediaFile, error) { return scanRootNoting(r, nil) }
+
+func scanRootNoting(r Root, unreadable func(path string, err error)) ([]*MediaFile, error) {
+	files, err := scanNoting(r.Path, unreadable)
 	if r.Kind == rootMovies {
 		for _, f := range files {
 			f.Guess.IsSeries = false

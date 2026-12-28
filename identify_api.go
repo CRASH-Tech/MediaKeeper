@@ -35,6 +35,7 @@ type resolveRequest struct {
 	AsMovie bool   `json:"asMovie"` // a series kept as one file
 	Season  int    `json:"season"`  // for a file without an episode number
 	Episode int    `json:"episode"`
+	Only    bool   `json:"only"` // of a movie's versions, this file alone: it is another movie
 }
 
 var errNeedEpisode = errors.New("this is a series: give the season and the episode of the file, or keep it as a movie")
@@ -96,15 +97,11 @@ func matchFor(a *App, u *Unit, req resolveRequest) (*Match, error) {
 		if req.Episode < 1 {
 			return nil, errNeedEpisode
 		}
-		f := u.Files[0]
-		f.Guess.IsSeries, f.Guess.Season, f.Guess.Episodes = true, req.Season, []int{req.Episode}
-		u.Kind = kindTV
+		u.asEpisode(req.Season, req.Episode)
 	case m.Movie != nil && u.Kind == kindTV:
-		if len(u.Files) > 1 {
+		if !u.asMovie() {
 			return nil, fmt.Errorf("%q is a movie, but there are %d files", m.Movie.Title, len(u.Files))
 		}
-		u.Files[0].Guess.IsSeries = false
-		u.Kind = kindMovie
 	}
 	return m, nil
 }
@@ -121,8 +118,9 @@ func firstFailure(out string) error {
 
 // fixUnit prepares re-identifying a title of the library: an organizer over
 // the library folder the title is in, the unit made of the title's files,
-// and the files MediaKeeper generated for the current, wrong identity.
-func (s *Server) fixUnit(id string, out *bytes.Buffer) (a *App, u *Unit, generated []string, err error) {
+// and the files MediaKeeper generated for the current, wrong identity. A
+// movie comes with its versions next to it, unless only is set.
+func (s *Server) fixUnit(id string, only bool, out *bytes.Buffer) (a *App, u *Unit, generated []string, err error) {
 	cat, err := s.lib.Catalog()
 	if err != nil {
 		return nil, nil, nil, err
@@ -159,12 +157,16 @@ func (s *Server) fixUnit(id string, out *bytes.Buffer) (a *App, u *Unit, generat
 	if it := cat.items[id]; it != nil && it.Kind == kindEpisode {
 		show = it.Show // an episode stands for its series
 	} else if it != nil {
-		items = []*CatItem{it}
+		if items = it.nextTo(); only {
+			items = []*CatItem{it}
+		}
 		u = &Unit{Kind: kindMovie, Title: it.Title, Year: it.Year}
-		generated = append(generated, sidecar(it, ".nfo"))
+		for _, v := range items {
+			generated = append(generated, sidecar(v, ".nfo"))
+		}
 	}
 	if show != nil {
-		items = show.Episodes()
+		items = show.Files()
 		u = &Unit{Kind: kindTV, Title: show.Title, Year: show.Year}
 		for _, ep := range items {
 			generated = append(generated, sidecar(ep, ".nfo"), sidecar(ep, "-thumb.jpg"))
@@ -182,6 +184,11 @@ func (s *Server) fixUnit(id string, out *bytes.Buffer) (a *App, u *Unit, generat
 		f := byPath[it.Path]
 		if f == nil {
 			return nil, nil, nil, errors.New("the files have changed, reload the page")
+		}
+		// The number of an episode may be known only from its .nfo.
+		if g := &f.Guess; it.Kind == kindEpisode && it.Episode > 0 &&
+			(len(g.Episodes) == 0 || g.Season != it.Season.Number || g.Episodes[0] != it.Episode) {
+			g.IsSeries, g.Season, g.Episodes = true, it.Season.Number, episodeRange(it.Episode, it.EpisodeEnd)
 		}
 		u.Files = append(u.Files, f)
 	}
@@ -202,14 +209,36 @@ type fixOptions struct {
 // renamed and moved as for a new title, and its .nfo and artwork replaced.
 // The run is journaled, so "mediakeeper -undo" puts the names back. It
 // returns where the title is now: the series folder, or the movie's file.
+//
+// Versions of a movie in other folders are the same title: they follow, each
+// folder on its own.
 func (s *Server) fix(id string, req resolveRequest, opt fixOptions) (string, error) {
+	var others []*CatItem
+	if cat, err := s.lib.Catalog(); err == nil && !req.Only {
+		if it := cat.items[id]; it != nil && it.Kind == kindMovie {
+			others = it.elsewhere()
+		}
+	}
+	dst, err := s.fixOne(id, req, opt)
+	for _, v := range others {
+		if err == nil {
+			_, err = s.fixOne(v.ID, req, opt)
+		}
+	}
+	return dst, err
+}
+
+func (s *Server) fixOne(id string, req resolveRequest, opt fixOptions) (string, error) {
 	s.organizing.Lock()
 	defer s.organizing.Unlock()
 
 	var out bytes.Buffer
-	a, u, generated, err := s.fixUnit(id, &out)
+	a, u, generated, err := s.fixUnit(id, req.Only, &out)
 	if err != nil {
 		return "", err
+	}
+	if fileTags.writing(u.Files...) {
+		return "", errTagsBeingWritten
 	}
 	m, err := matchFor(a, u, req)
 	if err != nil {
@@ -227,7 +256,7 @@ func (s *Server) fix(id string, req resolveRequest, opt fixOptions) (string, err
 			return "", err
 		}
 	} else {
-		a.AddMovie(plan, u.Files[0], m.Movie)
+		a.AddMovie(plan, u.Files, m.Movie)
 	}
 	// Nothing is touched if the new name is taken by another title.
 	for _, it := range plan.Items {
@@ -277,7 +306,7 @@ func (s *Server) fixAPI(w http.ResponseWriter, r *http.Request, id, action strin
 	switch {
 	case action == "search" && r.Method == http.MethodGet:
 		var out bytes.Buffer
-		a, u, _, ferr := s.fixUnit(id, &out)
+		a, u, _, ferr := s.fixUnit(id, false, &out)
 		if err = ferr; err == nil {
 			writeJSON(w, http.StatusOK, candidatesFor(a, u, r.URL.Query().Get("q")))
 			return

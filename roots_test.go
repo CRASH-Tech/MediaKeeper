@@ -191,10 +191,7 @@ func TestServerWithSeveralFolders(t *testing.T) {
 	}
 
 	// DLNA lists the files of each folder under its name.
-	dl, err := buildLibrary(roots)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dl := buildLibrary(roots, scanRoot)
 	var names []string
 	for _, n := range dl.nodes[dlnaFoldersID].Children {
 		names = append(names, n.Title)

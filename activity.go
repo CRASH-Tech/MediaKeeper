@@ -75,7 +75,7 @@ func catalogChanges(old, cat *Catalog, log func(string, ...any)) {
 	}
 	episodes := 0
 	for _, it := range cat.items {
-		if it.Kind == kindEpisode {
+		if it.Kind == kindEpisode && it.Main == nil {
 			episodes++
 		}
 	}
@@ -85,13 +85,29 @@ func catalogChanges(old, cat *Catalog, log func(string, ...any)) {
 	}
 	var added, gone []string
 	for id, it := range cat.items {
-		if it.Kind == kindMovie && old.items[id] == nil {
+		if old.items[id] != nil {
+			continue
+		}
+		another := false // a version of a title that was there before
+		for _, v := range it.all() {
+			another = another || old.items[v.ID] != nil
+		}
+		if another {
+			added = append(added, titleOf(it)+" (another version)")
+		} else if it.Kind == kindMovie && it.Main == nil {
 			added = append(added, titleOf(it))
 		}
 	}
 	for id, it := range old.items {
 		if it.Kind == kindMovie && cat.items[id] == nil {
-			gone = append(gone, titleOf(it))
+			name := titleOf(it)
+			for _, v := range it.all() {
+				if cat.items[v.ID] != nil {
+					name += " (one of its versions)"
+					break
+				}
+			}
+			gone = append(gone, name)
 		}
 	}
 	for id, show := range cat.shows {

@@ -35,6 +35,7 @@ type ServerConfig struct {
 	Name     string `yaml:"name,omitempty" json:"name,omitempty"`
 	Database string `yaml:"database,omitempty" json:"-"`                // the SQLite file: only in config.yaml, never in the database
 	Cache    string `yaml:"cache,omitempty" json:"cache,omitempty"`     // the folder of screenshots and episode stills
+	Temp     string `yaml:"temp,omitempty" json:"temp,omitempty"`       // the folder of converted video while it is watched
 	HWAccel  string `yaml:"hwaccel,omitempty" json:"hwaccel,omitempty"` // a graphics card for conversions
 	Port     int    `yaml:"port,omitempty" json:"port,omitempty"`
 	DLNA     *bool  `yaml:"dlna,omitempty" json:"dlna,omitempty"`
@@ -361,6 +362,9 @@ func saveConfig(c Config) error {
 	sub("The folder of screenshots and episode stills; .cache in the first library folder by default.\n"+
 		"  # Also -cache, MEDIAKEEPER_CACHE. Moving it is harmless: the images are taken again.",
 		"cache", s.Cache, s.Cache != "", "/var/cache/mediakeeper")
+	sub("The folder of converted video while it is watched; the system's temporary folder by default.\n"+
+		"  # Some gigabytes at most, deleted when the viewer leaves. Also -temp, MEDIAKEEPER_TEMP.",
+		"temp", s.Temp, s.Temp != "", "/var/tmp/mediakeeper")
 	sub("Convert video on a graphics card: auto, vaapi (Intel, AMD), qsv (Intel Quick Sync), nvenc (NVIDIA)\n"+
 		"  # or none (the processor; the default). vaapi and qsv may name the device: vaapi:/dev/dri/renderD129.\n"+
 		"  # A card is used only when a test conversion works; a file it fails on goes to the processor.\n"+

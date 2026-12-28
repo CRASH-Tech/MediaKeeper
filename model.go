@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"html"
@@ -425,11 +426,19 @@ func DownloadFile(imageURL, dest string) error {
 	if resp.StatusCode != http.StatusOK {
 		return errors.New(resp.Status)
 	}
+	// A page saying "blocked" or "sign in" also comes with 200 OK.
+	body := bufio.NewReader(resp.Body)
+	start, _ := body.Peek(512)
+	for _, typ := range []string{resp.Header.Get("Content-Type"), http.DetectContentType(start)} {
+		if strings.HasPrefix(typ, "text/html") || strings.HasPrefix(typ, "application/json") {
+			return errors.New("the server sent a page instead of a picture")
+		}
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".mk-*")
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(tmp, resp.Body)
+	_, err = io.Copy(tmp, body)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}

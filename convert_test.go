@@ -97,7 +97,7 @@ func TestHWFallback(t *testing.T) {
 	if u == nil {
 		u = &User{ID: "tester", Name: "tester"}
 	}
-	v, err := s.hls.startVOD(it, u, 0, 0, -1)
+	v, err := s.hls.startVOD(it, u, 0, convertOptions{burn: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

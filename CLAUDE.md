@@ -39,11 +39,12 @@ Notes for Claude working on this repository. The architecture is described in
 ```sh
 go build -o mediakeeper .            # web/ is embedded with go:embed
 go test ./...                        # ~15 s; some tests use ffmpeg/ffprobe/mkvtoolnix if installed
-test -z "$(gofmt -l .)" && go vet ./... && go test ./...   # exactly what CI runs — run before handing over
+test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...   # what CI runs — run before handing over
 GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touching dependencies
 ```
 
-- CI (`.github/workflows/build.yml`): gofmt, vet, tests on push/PR; binaries
+- CI (`.github/workflows/build.yml`): gofmt, vet, tests with `-race` on
+  push/PR; `staticcheck` and `govulncheck` in a job of their own; binaries
   for linux amd64/arm64/armv7, darwin amd64/arm64, windows amd64 with
   `CGO_ENABLED=0`; a GitHub release on `v*` tags; a Docker image to Docker
   Hub (`DOCKERHUB_USERNAME` variable, `DOCKERHUB_TOKEN` secret).
@@ -64,11 +65,11 @@ GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touc
 | Identification | `identify.go` (search, autoPick, console dialog, refs), `identify_api.go` (web: candidates, `fix`, `fixUnit`) |
 | Filing and undo | `plan.go` (AddMovie/AddShow, Apply), `nfo.go`, `tagger.go`, `undo.go` |
 | Server core | `server.go` (Server, Handler, roots, slots, `moved`), `web.go` (web API), `users.go` (SQLite: accounts, sessions, watch states, history), `mine.go` (ratings, watchlist, history API) |
-| Catalogue for the server | `catalog.go` (CatItem/CatShow, IDs), `probe.go` (ffprobe cache) |
+| Catalogue for the server | `catalog.go` (CatItem/CatShow, IDs), `rescan.go` (scans in the background), `versions.go` (several files of one title: labels, filing, grouping, shared marks), `probe.go` (ffprobe, its cache in the database) |
 | Editing metadata | `meta.go` (movies, generic `.nfo` XML editing, tag writer), `meta_show.go` (series, episodes) |
-| Playback | `convert.go` (`convertArgs`: copy/re-encode, burned-in subtitles, graphics cards), `hls.go` (growing HLS for Safari), `vod.go` (whole-film HLS), `mkvcues.go` (Matroska key frame index), `subtitles.go` (tracks, extraction to WebVTT), `screens.go` (screenshots, episode stills) |
-| Jellyfin API | `jellyfin.go` (routes, DTOs), `jellyfin_play.go` (PlaybackInfo, device profiles, play sessions, master playlist), `debug.go` (`-debug` request log) |
-| DLNA | `dlna.go`, `dlna_library.go` (its own scan of the folders), `ssdp.go` |
+| Playback | `convert.go` (`convertArgs`: copy/re-encode, burned-in subtitles, graphics cards, bitrate limits), `hdr.go` (HDR → SDR colour tables), `hls.go` (growing HLS for Safari), `vod.go` (whole-film HLS), `mkvcues.go` (Matroska key frame index), `subtitles.go` (tracks, extraction to WebVTT, `.ass`/`.vtt` files), `screens.go` (screenshots, episode stills), `links.go` (signed links for other players) |
+| Jellyfin API | `jellyfin.go` (routes, DTOs), `jellyfin_play.go` (PlaybackInfo, device profiles, play sessions, master playlist), `jellyfin_profile.go` (codec conditions of apps), `debug.go` (`-debug` request log) |
+| DLNA | `dlna.go`, `dlna_library.go` (its tree, from the catalogue's scan), `ssdp.go` |
 | Downloads | `downloads.go` (HTTP, aria2c, organizing, presets) |
 | Web UI | `web/index.html`, `web/static/app.js` (vanilla JS, no build step), `web/static/style.css`, icons |
 
@@ -106,6 +107,10 @@ GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touc
   reordering folders keeps IDs. Keys given by place match the old scheme:
   the first folder has an empty key (its IDs predate multiple folders), the
   others their path + `\x00`.
+- **Versions**: `cat.Movies` and `season.Episodes` hold only the main file of a
+  title, `cat.items` every file. Take `it.main()` for what concerns the title
+  (lists, history, artwork), `it.all()`/`show.Files()` for what concerns the
+  files (renaming, tags, `.nfo`).
 - When the server renames files, call `s.moved(before, map[old]new)` so watch
   states, history and download links follow (`Auth.Moved`).
 
@@ -175,6 +180,19 @@ GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touc
   `<cache>/subtitles/` and served as WebVTT with an offset; picture tracks
   (PGS/DVD) are burned in (`convertOptions.burn` = ffmpeg's `0:s:N`, `-1` for
   none — every caller sets it explicitly; 0 means the first track!).
+- **HDR** (`hdr.go`): a colour table (`lut3d`) over YUV planes passed off as
+  RGB (`mergeplanes`), computed by the server. Slower ways were measured on
+  4K: `zscale`+`tonemap` 14 frames/s, `lut3d` over RGB 15, this 22 (30 with
+  the ffmpeg of the Docker image).
+- **Scans** (`rescan.go`): merely old → rescan in the background; after
+  `Invalidate`/`refresh` the next request waits. `readNFO` returns a shared
+  value: never change it.
+- **Converted video** goes to `s.streamDir()` only: the folder is touched
+  while in use (`streamAlive`), and `sweepStreams` deletes untouched ones —
+  the user's own server may be running beside a scratch one.
+- **Subtitle files** are numbered `.srt` first (`subtitleOrder`): clients
+  refer to them by number.
+- **DLNA** answers the local network only (`fromLocalNetwork`).
 - **Hardware conversion** (`convert.go`): `hwaccel` none/auto/vaapi/qsv/nvenc,
   chosen only if a test encode works at start; a file the card fails on is
   remembered (`hwGaveUp`) and goes to the CPU (VOD retries at once). There is
@@ -183,10 +201,16 @@ GOTOOLCHAIN=go1.24.0 go build .      # go.mod promises Go 1.24: check after touc
 - **Conversion slots**: at most two ffmpeg conversions; a viewer's new stream
   ends their previous one first (`viewerStreams`), and a slot is waited for
   up to 10 s.
-- **Web player**: converted video gets the app's own controls over the
-  picture (the browser's cannot seek a stream of unknown length; Safari calls
-  it "Live Broadcast"); full screen is the whole player.
-- **Paths**: database `-db` > `MEDIAKEEPER_DB` > `server.database` of
+- **Web player**: every video gets the app's own controls over the picture
+  (the browser's cannot seek a stream of unknown length; Safari calls it "Live
+  Broadcast"); full screen is `.player-host`, kept when the next episode takes
+  over. Keys go by `e.code`: the user's layout is Russian. The clipboard API
+  is missing on plain http, so `copyFrom` has a fallback.
+- **Links** (`/link/{token}/…`): never put a login token into an address given
+  to the user; a link's token opens one video and is signed with the password
+  hash, so a new password cancels it.
+- **Paths**: converted video `-temp` > `MEDIAKEEPER_TEMP` > the `temp` setting
+  > the system's temporary folder; database `-db` > `MEDIAKEEPER_DB` > `server.database` of
   `config.yaml` > `mediakeeper.db` next to `config.yaml`; cache (screenshots,
   stills) `-cache` > `MEDIAKEEPER_CACHE` > the `cache` setting >
   `<first folder>/.cache` > `cache` next to the database (`chosenPath`:

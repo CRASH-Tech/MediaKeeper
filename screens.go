@@ -72,6 +72,7 @@ func (m *screenMaker) stillPath(id string) string { return filepath.Join(m.still
 // episodeStill is the picture of an episode: its own still, or the frame
 // taken from it; "" while there is neither.
 func (s *Server) episodeStill(it *CatItem) string {
+	it = it.main()
 	if it.Thumb != "" {
 		return it.Thumb
 	}
@@ -240,7 +241,7 @@ func (m *screenMaker) take(job screenJob) error {
 	if duration <= 0 {
 		return fmt.Errorf("%s: the length of the video is unknown", it.Title)
 	}
-	filters := fmt.Sprintf("thumbnail=40,scale='min(%d,iw)':-2", screenWidth)
+	filters := fmt.Sprintf("thumbnail=40,scale='min(%d,iw)':-2", screenWidth) + m.s.sdrFilters(info.stream("video"))
 	if v := info.stream("video"); v != nil && v.Interlaced() {
 		filters = "bwdif=mode=send_frame," + filters
 	}
@@ -293,7 +294,7 @@ func (m *screenMaker) takeStill(id string) error {
 	if duration <= 0 {
 		return fmt.Errorf("%s: the length of the video is unknown", it.Rel)
 	}
-	filters := fmt.Sprintf("thumbnail=40,scale='min(%d,iw)':-2", stillWidth)
+	filters := fmt.Sprintf("thumbnail=40,scale='min(%d,iw)':-2", stillWidth) + m.s.sdrFilters(info.stream("video"))
 	if v := info.stream("video"); v != nil && v.Interlaced() {
 		filters = "bwdif=mode=send_frame," + filters
 	}
@@ -319,6 +320,22 @@ func (m *screenMaker) prune() {
 	if err != nil {
 		return
 	}
+	// The titles of a disk that is not mounted now (its folder is missing, or
+	// empty) are not gone: their images would only have to be made again.
+	filled := map[string]bool{}
+	for _, it := range cat.items {
+		filled[it.Root] = true
+	}
+	for _, r := range m.s.config().Libraries {
+		if !filled[r.Path] {
+			return
+		}
+	}
+	there := map[string]bool{}
+	for _, it := range cat.items {
+		there[it.Path] = true
+	}
+	m.s.auth.pruneProbes(there)
 	entries, _ := os.ReadDir(m.shotsDir())
 	for _, e := range entries {
 		if cat.items[e.Name()] == nil {
@@ -343,6 +360,8 @@ func (m *screenMaker) api(w http.ResponseWriter, r *http.Request, u *User, id, r
 	if it := cat.items[id]; it == nil || it.Kind != kindMovie {
 		apiError(w, http.StatusNotFound, errNotFound)
 		return
+	} else {
+		id = it.main().ID // one set for all versions
 	}
 	switch {
 	case rest == "" && r.Method == http.MethodGet:

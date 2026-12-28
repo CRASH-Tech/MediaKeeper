@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -26,7 +27,7 @@ func (s *Server) showFolder(show *CatShow) (string, error) {
 		return show.Dir, nil
 	}
 	var out bytes.Buffer
-	a, u, _, err := s.fixUnit(show.ID, &out)
+	a, u, _, err := s.fixUnit(show.ID, false, &out)
 	if err != nil {
 		return "", err
 	}
@@ -209,7 +210,7 @@ func (s *Server) saveShow(show *CatShow, dir string, m metaSave) (map[string]any
 	var problems []string
 	renamed := before.Title != after.Title
 	if err == nil && renamed { // the episodes name their series too
-		for _, ep := range show.Episodes() {
+		for _, ep := range show.Files() {
 			e, err := readNFOFile(episodeNFOPath(ep), "episodedetails")
 			if err != nil || e.created || e.root.child("showtitle") == nil {
 				continue
@@ -239,7 +240,7 @@ func (s *Server) saveShow(show *CatShow, dir string, m metaSave) (map[string]any
 	if !s.tagsOff() && (renamed || before.IMDb != after.IMDb || before.TMDB != after.TMDB ||
 		strings.Join(before.Genres, ",") != strings.Join(after.Genres, ",")) {
 		var jobs []tagJob
-		for _, ep := range show.Episodes() {
+		for _, ep := range show.Files() {
 			e, err := readNFOFile(episodeNFOPath(ep), "episodedetails")
 			if err != nil {
 				continue
@@ -308,7 +309,10 @@ func (s *Server) showIn(dir, otherwise string) string {
 //	GET              the title, date and description
 //	POST             new ones (JSON episodeMeta)
 //	POST thumb       a new still
+//
+// All versions of the episode get them.
 func (s *Server) episodeMetaAPI(w http.ResponseWriter, r *http.Request, ep *CatItem, part string) {
+	ep = ep.main()
 	nfo, err := readNFOFile(episodeNFOPath(ep), "episodedetails")
 	if err != nil {
 		apiError(w, http.StatusBadRequest, err)
@@ -328,8 +332,9 @@ func (s *Server) episodeMetaAPI(w http.ResponseWriter, r *http.Request, ep *CatI
 			return
 		}
 		s.organizing.Lock()
+		fresh := nfo.created
 		nfo.root.set("title", e.Title)
-		if nfo.created { // what a media center needs to place it
+		if fresh { // what a media center needs to place it
 			nfo.root.set("showtitle", ep.Show.Title)
 			nfo.root.set("season", fmt.Sprint(ep.Season.Number))
 			nfo.root.set("episode", fmt.Sprint(ep.Episode))
@@ -337,18 +342,35 @@ func (s *Server) episodeMetaAPI(w http.ResponseWriter, r *http.Request, ep *CatI
 		nfo.root.set("aired", e.Aired)
 		nfo.root.set("plot", e.Plot)
 		err := nfo.write()
+		var jobs []tagJob
+		for _, v := range ep.all() {
+			if v != ep && err == nil {
+				err = copyNFO(nfo, episodeNFOPath(v), func(n *xmlNode) {
+					n.set("title", e.Title)
+					n.set("aired", e.Aired)
+					n.set("plot", e.Plot)
+				})
+			}
+			jobs = append(jobs, tagJob{v.Path, episodeTags(v, &nfo.root, s.showNode(v.Show))})
+		}
 		s.organizing.Unlock()
 		if err != nil {
 			apiError(w, http.StatusInternalServerError, err)
 			return
 		}
 		s.refresh()
-		tags := !s.tagsOff() && fileTags.write(s, tagJob{ep.Path, episodeTags(ep, &nfo.root, s.showNode(ep.Show))})
+		tags := !s.tagsOff() && fileTags.write(s, jobs...)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tags": tags})
 	case part == "thumb" && r.Method == http.MethodPost:
-		if err := saveUploadedImage(r, strings.TrimSuffix(ep.Path, filepath.Ext(ep.Path))+"-thumb.jpg"); err != nil {
+		still := func(v *CatItem) string { return strings.TrimSuffix(v.Path, filepath.Ext(v.Path)) + "-thumb.jpg" }
+		if err := saveUploadedImage(r, still(ep)); err != nil {
 			apiError(w, http.StatusBadRequest, err)
 			return
+		}
+		for _, v := range ep.all()[1:] {
+			if exists(still(v)) { // the old one: without it the main version's is shown
+				os.Remove(still(v))
+			}
 		}
 		s.refresh()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

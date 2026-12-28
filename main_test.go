@@ -706,7 +706,7 @@ func TestKeylessSources(t *testing.T) {
 	}
 	var shown []string
 	for _, id := range []string{dlnaMoviesID, dlnaSeriesID} {
-		for _, n := range dlna.lib.nodes[id].Children {
+		for _, n := range dlna.scan.value.nodes[id].Children {
 			shown = append(shown, n.Title)
 		}
 	}
@@ -862,8 +862,9 @@ func TestNeverOverwrites(t *testing.T) {
 	if data, _ := os.ReadFile(occupied); string(data) != "other" {
 		t.Errorf("existing file was overwritten")
 	}
-	if _, err := os.Stat(filepath.Join(root, "Iron Man (2008) IMAX.mkv")); err != nil {
-		t.Errorf("source must stay in place when the target is occupied: %v", err)
+	// Another file of the movie is filed next to it, as a version.
+	if version := strings.TrimSuffix(occupied, ".mkv") + " - IMAX.mkv"; !exists(version) {
+		t.Errorf("the version was not filed:\n  %s", strings.Join(tree(t, root), "\n  "))
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -26,9 +27,10 @@ const jfPlaySessionLife = 24 * time.Hour
 
 type jfPlaySession struct {
 	user *User
-	item string
+	item string // the title: any of its versions may be played
 	at   time.Time
 	hls  string // the conversion started for it, if any
+	file string // the version that is converted
 }
 
 type jfPlaySessions struct {
@@ -76,6 +78,8 @@ type jfDeviceProfile struct {
 	SubtitleProfiles []struct {
 		Format, Method string
 	}
+	CodecProfiles       []jfCodecProfile // what of a codec it takes (jellyfin_profile.go)
+	MaxStreamingBitrate int64
 }
 
 // drawsItself tells whether the player shows a picture subtitle format
@@ -148,6 +152,17 @@ func (p *jfDeviceProfile) takes(container, video, audio string) bool {
 	return false
 }
 
+type jfPlaybackRequest struct {
+	DeviceProfile       *jfDeviceProfile
+	MediaSourceId       string
+	AudioStreamIndex    *int
+	SubtitleStreamIndex *int
+	StartTimeTicks      int64
+	MaxStreamingBitrate int64 // what the connection takes: chosen by the user, or measured
+	EnableDirectPlay    *bool
+	EnableTranscoding   *bool
+}
+
 // playbackInfo answers how an app is to play a video.
 func (c *jfContext) playbackInfo() {
 	e, ok := c.entry()
@@ -157,15 +172,7 @@ func (c *jfContext) playbackInfo() {
 		}
 		return
 	}
-	it := e.item
-	var req struct {
-		DeviceProfile       *jfDeviceProfile
-		AudioStreamIndex    *int
-		SubtitleStreamIndex *int
-		StartTimeTicks      int64
-		EnableDirectPlay    *bool
-		EnableTranscoding   *bool
-	}
+	var req jfPlaybackRequest
 	if c.r.Method == http.MethodPost {
 		c.body(&req)
 	}
@@ -177,11 +184,42 @@ func (c *jfContext) playbackInfo() {
 		n := c.q.int("subtitlestreamindex")
 		req.SubtitleStreamIndex = &n
 	}
+	// The version asked for, or all of them to choose from. The tracks are
+	// those of the first.
+	play := c.s.plays.issue(c.u, e.item.main().ID)
+	var sources []map[string]any
+	asked := ""
+	if e.item.Main != nil { // the app knows the version by itself
+		asked = e.item.ID
+	}
+	if id := jfID(firstNonEmpty(req.MediaSourceId, c.q["mediasourceid"], asked)); id != "" && e.item.version(id).ID == id {
+		sources = append(sources, c.playable(e.item.version(id), &req, play))
+	} else {
+		for _, v := range e.item.all() {
+			sources = append(sources, c.playable(v, &req, play))
+			req.AudioStreamIndex, req.SubtitleStreamIndex = nil, nil
+		}
+	}
+	if len(e.item.all()) > 1 {
+		labels := c.s.versionLabels(e.item)
+		for i, v := range e.item.all() {
+			for _, source := range sources {
+				if source["Id"] == v.ID {
+					source["Name"] = labels[i]
+				}
+			}
+		}
+	}
+	c.json(map[string]any{"MediaSources": sources, "PlaySessionId": play})
+}
+
+// playable is a file as a media source, with how the app is to play it.
+func (c *jfContext) playable(it *CatItem, req *jfPlaybackRequest, play string) map[string]any {
 	info := c.s.lib.ProbeNow(it) // a file just downloaded may not be measured yet
-	play := c.s.plays.issue(c.u, it.ID)
 	source := c.mediaSource(it)
 
 	video, audio := "", ""
+	var sound *streamInfo
 	if v := info.stream("video"); v != nil {
 		video = v.Codec
 	}
@@ -191,13 +229,33 @@ func (c *jfContext) playbackInfo() {
 	} else if i, ok := source["DefaultAudioStreamIndex"].(int); ok {
 		audioIndex = i
 	}
-	for _, st := range info.Streams {
+	for i, st := range info.Streams {
 		if st.Type == "audio" && (audio == "" || st.Index == audioIndex) {
-			audio = st.Codec
+			audio, sound = st.Codec, &info.Streams[i]
 		}
 	}
 	container := strings.TrimPrefix(strings.ToLower(filepath.Ext(it.Path)), ".")
 	direct := req.DeviceProfile == nil || req.DeviceProfile.takes(container, video, audio)
+	why, encode := "", false
+	if req.DeviceProfile != nil {
+		if !direct {
+			why = "not a format its player takes"
+		}
+		// An H.264 track the player does not take is not copied either.
+		if reason, picture := req.DeviceProfile.breaks(container, info, sound); reason != "" {
+			why, encode, direct = reason, picture, false
+		}
+	}
+	limit := req.MaxStreamingBitrate
+	if limit <= 0 {
+		limit = c.q.int64("maxstreamingbitrate")
+	}
+	if limit <= 0 && req.DeviceProfile != nil {
+		limit = req.DeviceProfile.MaxStreamingBitrate
+	}
+	if limit > 0 && int64(info.Bitrate) > limit {
+		why, direct = fmt.Sprintf("%d kbit/s, and the app asks for at most %d", info.Bitrate/1000, limit/1000), false
+	}
 	if req.EnableDirectPlay != nil && !*req.EnableDirectPlay {
 		direct = false
 	}
@@ -226,6 +284,12 @@ func (c *jfContext) playbackInfo() {
 		if req.StartTimeTicks > 0 {
 			url += fmt.Sprintf("&StartTimeTicks=%d", req.StartTimeTicks)
 		}
+		if limit > 0 && limit <= math.MaxInt32 {
+			url += fmt.Sprintf("&MaxStreamingBitrate=%d", limit)
+		}
+		if encode {
+			url += "&AllowVideoStreamCopy=false"
+		}
 		if burn >= 0 {
 			url += fmt.Sprintf("&SubtitleStreamIndex=%d&SubtitleMethod=Encode", subtitle)
 		}
@@ -245,18 +309,24 @@ func (c *jfContext) playbackInfo() {
 		}
 	}
 	if c.s.debug != nil {
-		c.s.log("JF playback of %q (%s, %s/%s): %s", it.Title, container, video, audio,
-			map[bool]string{true: "as it is", false: "converted (HLS)"}[direct || !canConvert])
+		how := "as it is"
+		if !direct && canConvert {
+			how = "converted (HLS)"
+			if why != "" {
+				how += ": " + why
+			}
+		}
+		c.s.log("JF playback of %q (%s, %s/%s): %s", it.Title, container, video, audio, how)
 	}
-	c.json(map[string]any{"MediaSources": []any{source}, "PlaySessionId": play})
+	return source
 }
 
-// playUser is who may fetch a video by the play session in its address.
-func (c *jfContext) playUser(item string) *User {
+// playUser is who may fetch a title by the play session in its address.
+func (c *jfContext) playUser(it *CatItem) *User {
 	if c.u != nil {
 		return c.u
 	}
-	if ps := c.s.plays.find(c.q["playsessionid"], item); ps != nil {
+	if ps := c.s.plays.find(c.q["playsessionid"], it.main().ID); ps != nil {
 		return ps.user
 	}
 	return nil
@@ -272,8 +342,8 @@ func (c *jfContext) master() {
 		}
 		return
 	}
-	it := e.item
-	u := c.playUser(it.ID)
+	it := c.video(e.item)
+	u := c.playUser(it)
 	if u == nil {
 		http.Error(c.w, "Unauthorized", http.StatusUnauthorized)
 		return
@@ -296,10 +366,12 @@ func (c *jfContext) master() {
 			burn = n
 		}
 	}
-	ps := c.s.plays.find(c.q["playsessionid"], it.ID)
+	o := convertOptions{audio: audio, burn: burn, maxRate: max(c.q.int("maxstreamingbitrate"), 0),
+		encode: strings.EqualFold(c.q["allowvideostreamcopy"], "false")}
+	ps := c.s.plays.find(c.q["playsessionid"], it.main().ID)
 	// Asked again for the same playback: the same conversion.
 	id, copied := "", false
-	if ps != nil && ps.hls != "" {
+	if ps != nil && ps.hls != "" && ps.file == it.ID {
 		if v := c.s.hls.vod(ps.hls); v != nil {
 			id, copied = v.id, v.copied
 		} else if sess := c.s.hls.session(ps.hls); sess != nil {
@@ -309,7 +381,7 @@ func (c *jfContext) master() {
 	if id == "" {
 		// The whole film, so the player can seek anywhere; a file whose key
 		// frames are not known gets the playlist that grows instead.
-		v, err := c.s.hls.startVOD(it, u, from, audio, burn)
+		v, err := c.s.hls.startVOD(it, u, from, o)
 		if err == nil {
 			id, copied = v.id, v.copied
 		} else if err == errBusyConverting {
@@ -319,7 +391,7 @@ func (c *jfContext) master() {
 			if c.s.debug != nil {
 				c.s.log("JF whole-film conversion of %q not possible (%v): the growing playlist instead", it.Title, err)
 			}
-			sess, err := c.s.hls.start(it, u, from, audio, burn)
+			sess, err := c.s.hls.start(it, u, from, o)
 			if err != nil {
 				status := http.StatusInternalServerError
 				if err == errBusyConverting {
@@ -332,13 +404,15 @@ func (c *jfContext) master() {
 		}
 		if ps != nil {
 			c.s.plays.mu.Lock()
-			ps.hls = id
+			ps.hls, ps.file = id, it.ID
 			c.s.plays.mu.Unlock()
 		}
 	}
 	bandwidth := 8_000_000
 	if info := c.s.lib.Probe(it); info.Bitrate > 0 && copied {
 		bandwidth = int(info.Bitrate) + 200_000 // the video is copied
+	} else if o.maxRate > 0 {
+		bandwidth = min(bandwidth, o.maxRate) // a player leaves out what says it needs more than there is
 	}
 	resolution := ""
 	if v := c.s.lib.Probe(it).stream("video"); v != nil && v.Width > 0 {

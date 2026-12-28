@@ -43,33 +43,37 @@ var dlnaMime = map[string]string{
 // players on the local network find it by themselves (SSDP), browse it
 // (ContentDirectory over SOAP) and play the files over HTTP.
 type DLNAServer struct {
-	roots      []Root
-	name, uuid string
-	port       int
-	log        func(format string, args ...any)
-	prober     *prober
+	uuid   string
+	port   int
+	log    func(format string, args ...any)
+	prober *prober
+	files  func(Root) ([]*MediaFile, error) // the videos of a library folder
 
 	mu       sync.Mutex
-	lib      *dlnaLibrary
-	scanned  time.Time
+	roots    []Root
+	name     string
 	updateID int
+	scan     rescanned[*dlnaLibrary]
 }
 
 func NewDLNAServer(root, name string, port int, log func(string, ...any)) (*DLNAServer, error) {
-	return newDLNAServer([]Root{{Path: root}}, "", name, port, log, newProber())
+	return newDLNAServer([]Root{{Path: root}}, "", name, port, log, newProber(), scanRoot)
 }
 
 // newDLNAServer serves the library folders; its UUID, by which players
 // know it, comes from the first folder (as it always did), or from the
-// server's own id while there is no folder yet.
-func newDLNAServer(roots []Root, serverID, name string, port int, log func(string, ...any), p *prober) (*DLNAServer, error) {
+// server's own id while there is no folder yet. files lists the videos of a
+// folder: the web server passes the last scan of its catalogue, so that the
+// disks are not read twice.
+func newDLNAServer(roots []Root, serverID, name string, port int, log func(string, ...any), p *prober, files func(Root) ([]*MediaFile, error)) (*DLNAServer, error) {
 	host, _ := os.Hostname()
 	seed := serverID
 	if len(roots) > 0 {
 		seed = roots[0].Path
 	}
 	sum := sha1.Sum([]byte("mediakeeper|" + host + "|" + seed))
-	s := &DLNAServer{roots: roots, name: name, port: port, log: log, prober: p, updateID: 1,
+	s := &DLNAServer{roots: roots, name: name, port: port, log: log, prober: p, files: files, updateID: 1,
+		scan: rescanned[*dlnaLibrary]{after: dlnaRescanAfter},
 		// Stable across restarts, so that clients recognize the server.
 		uuid: fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])}
 	if _, err := s.library(); err != nil {
@@ -81,8 +85,9 @@ func newDLNAServer(roots []Root, serverID, name string, port int, log func(strin
 // setRoots changes the folders it serves; the tree is built anew.
 func (s *DLNAServer) setRoots(roots []Root) {
 	s.mu.Lock()
-	s.roots, s.scanned = roots, time.Time{}
+	s.roots = roots
 	s.mu.Unlock()
+	s.scan.invalidate()
 }
 
 // setName changes the name players show.
@@ -101,28 +106,23 @@ func (s *DLNAServer) serverName() string {
 // library returns the current tree, rescanning the directory when the last
 // scan is old: new files show up without restarting the server.
 func (s *DLNAServer) library() (*dlnaLibrary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.lib != nil && time.Since(s.scanned) < dlnaRescanAfter {
-		return s.lib, nil
-	}
-	lib, err := buildLibrary(s.roots) // (under s.mu)
-	if err != nil {
-		if s.lib != nil {
-			return s.lib, nil // keep serving what is known
+	return s.scan.get(func() *dlnaLibrary {
+		s.mu.Lock()
+		roots := s.roots
+		s.mu.Unlock()
+		return buildLibrary(roots, s.files)
+	}, func(old, lib *dlnaLibrary) {
+		if old != nil && old.signature != lib.signature {
+			s.mu.Lock()
+			s.updateID++
+			s.mu.Unlock()
 		}
-		return nil, err
-	}
-	if s.lib != nil && s.lib.signature != lib.signature {
-		s.updateID++
-	}
-	s.lib, s.scanned = lib, time.Now()
-	for _, n := range lib.nodes {
-		if n.IsItem() {
-			s.prober.request(n.Path, n.Size, n.ModTime)
+		for _, n := range lib.nodes {
+			if n.IsItem() {
+				s.prober.request(n.Path, n.Size, n.ModTime)
+			}
 		}
-	}
-	return lib, nil
+	}), nil
 }
 
 func (s *DLNAServer) serverHeader() string {
@@ -595,8 +595,13 @@ func (s *DLNAServer) handleSubtitles(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	text, err := subtitleText(n.Subs[0]) // UTF-8, whatever the file is in
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/srt; charset=utf-8")
-	http.ServeFile(w, r, n.Subs[0])
+	http.ServeContent(w, r, "", n.ModTime, strings.NewReader(text))
 }
 
 // handleIndex is a plain page for a browser: what the server offers.

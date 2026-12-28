@@ -25,7 +25,38 @@ type convertOptions struct {
 	audio int  // which audio track (ffmpeg's 0:a:N)
 	hls   bool // a key frame every hlsSegmentSeconds, where segments are cut
 	burn  int  // a picture subtitle track (ffmpeg's 0:s:N) burned in; -1 for none
+
+	// The most bits a second the viewer's connection takes, 0 for no limit:
+	// a file of more is re-encoded to less.
+	maxRate int
+	// The video is re-encoded even if it is H.264: the player does not take
+	// this one (its level, its size).
+	encode bool
 }
+
+// width is the most the picture of a re-encoded video is wide: Full HD, or
+// what looks good at the bits allowed.
+func (o convertOptions) width() int {
+	switch {
+	case o.maxRate <= 0 || o.maxRate >= 4_000_000:
+		return 1920
+	case o.maxRate >= 1_500_000:
+		return 1280
+	case o.maxRate >= 700_000:
+		return 854
+	}
+	return 640
+}
+
+// videoRate is what the limit leaves for the picture.
+func (o convertOptions) videoRate() int { return max(o.maxRate-audioRate, 200_000) }
+
+const audioRate = 192_000
+
+// hdrWidth is the most a video converted from HDR on the processor is wide:
+// changing the colours of every pixel takes about as long as all the rest,
+// and at Full HD many processors would fall behind the film.
+const hdrWidth = 1600
 
 // conversion is a set of ffmpeg options: those before -i (devices, decoding
 // on the card) and those after it.
@@ -39,9 +70,10 @@ func (s *Server) convertArgs(it *CatItem, o convertOptions) conversion {
 	info := s.lib.Probe(it)
 	v := info.stream("video")
 	c := conversion{output: []string{"-map", fmt.Sprintf("0:a:%d?", max(o.audio, 0)), "-sn", "-dn", "-map_chapters", "-1"}}
-	audio := []string{"-c:a", "aac", "-ac", "2", "-b:a", "192k"}
+	audio := []string{"-c:a", "aac", "-ac", "2", "-b:a", strconv.Itoa(audioRate)}
 
-	if o.burn < 0 && v != nil && v.Codec == "h264" && !strings.Contains(v.Profile, "10") && !v.Interlaced() {
+	tooMuch := o.maxRate > 0 && info.Bitrate > o.maxRate
+	if o.burn < 0 && !o.encode && !tooMuch && v != nil && v.Codec == "h264" && !strings.Contains(v.Profile, "10") && !v.Interlaced() {
 		c.copied = true
 		c.output = append([]string{"-map", "0:v:0"}, append(c.output, "-c:v", "copy")...)
 		c.output = append(c.output, audio...)
@@ -56,11 +88,11 @@ func (s *Server) convertArgs(it *CatItem, o convertOptions) conversion {
 	var video []string // the video filter chain and encoder
 	switch {
 	case hw == nil:
-		video = s.cpuVideo(v, interlaced, o.burn)
+		video = s.cpuVideo(v, interlaced, o)
 	default:
 		c.hw = hw.method
 		var input []string
-		input, video = hw.video(interlaced, o.burn)
+		input, video = hw.video(interlaced, o, s.sdrFilters(v))
 		c.input = input
 	}
 	if o.hls {
@@ -74,9 +106,14 @@ func (s *Server) convertArgs(it *CatItem, o convertOptions) conversion {
 }
 
 // cpuVideo re-encodes on the processor.
-func (s *Server) cpuVideo(v *streamInfo, interlaced bool, burn int) []string {
+func (s *Server) cpuVideo(v *streamInfo, interlaced bool, o convertOptions) []string {
 	var args []string
-	filters := "scale='min(1920,iw)':-2"
+	width, sdr := o.width(), s.sdrFilters(v)
+	if sdr != "" {
+		width = min(width, hdrWidth)
+	}
+	scale := fmt.Sprintf("scale='min(%d,iw)':-2", width) + sdr
+	filters := scale
 	if interlaced {
 		// One frame per pair of fields, at a steady rate: such files often
 		// carry uneven time stamps as well.
@@ -89,14 +126,18 @@ func (s *Server) cpuVideo(v *streamInfo, interlaced bool, burn int) []string {
 		}
 	}
 	args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p")
-	if burn >= 0 {
+	if o.maxRate > 0 {
+		rate := o.videoRate()
+		args = append(args, "-maxrate", strconv.Itoa(rate), "-bufsize", strconv.Itoa(2*rate))
+	}
+	if o.burn >= 0 {
 		// The subtitles are drawn over the picture before it is scaled:
 		// they are made for the film's own size.
 		before := ""
 		if interlaced {
 			before = "bwdif=mode=send_frame,"
 		}
-		chain := fmt.Sprintf("[0:v:0]%snull[base];[base][0:s:%d]overlay=eof_action=pass,scale='min(1920,iw)':-2[v]", before, burn)
+		chain := fmt.Sprintf("[0:v:0]%snull[base];[base][0:s:%d]overlay=eof_action=pass,%s[v]", before, o.burn, scale)
 		return append([]string{"-filter_complex", chain, "-map", "[v]"}, args...)
 	}
 	return append([]string{"-map", "0:v:0", "-vf", filters}, args...)
@@ -115,60 +156,81 @@ var hwMethods = []string{"vaapi", "qsv", "nvenc"}
 // the card from decoding to encoding where it can decode the file; where it
 // cannot, ffmpeg decodes on the processor and the frames are uploaded
 // ("format=…|vaapi,hwupload" takes either). Burned-in subtitles are drawn on
-// the processor, then the frames go to the card for scaling and encoding.
-func (h *hwAccel) video(interlaced bool, burn int) (input, args []string) {
-	const width = "w='min(1920,iw)':h=-2"
+// the processor, then the frames go to the card for scaling and encoding;
+// so are the colours of HDR changed (sdr: the filters for that), in a
+// picture made smaller first.
+func (h *hwAccel) video(interlaced bool, o convertOptions, sdr string) (input, args []string) {
+	width := fmt.Sprintf("w='min(%d,iw)':h=-2", o.width())
+	before := ""
+	if sdr != "" {
+		before = fmt.Sprintf("scale='min(%d,iw)':-2", o.width()) + sdr + ","
+	}
+	stays := o.burn < 0 && sdr == "" // on the card all the way
+	// The quality a film is encoded with, or the bits it is held to.
+	quality := func(free ...string) []string {
+		if o.maxRate <= 0 {
+			return free
+		}
+		rate := strconv.Itoa(o.videoRate())
+		return []string{"-b:v", rate, "-maxrate", rate, "-bufsize", strconv.Itoa(2 * o.videoRate())}
+	}
 	switch h.method {
 	case "vaapi":
 		input = []string{"-init_hw_device", "vaapi=va:" + h.device, "-filter_hw_device", "va"}
 		chain := "format=nv12|vaapi,hwupload,"
-		if burn < 0 {
+		if stays {
 			input = append(input, "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi")
 			if interlaced {
 				chain += "deinterlace_vaapi,"
 			}
 		}
 		chain += "scale_vaapi=" + width + ":format=nv12"
-		args = []string{"-c:v", "h264_vaapi", "-qp", "23"}
-		return input, append(h.chain(chain, interlaced, burn), args...)
+		args = append([]string{"-c:v", "h264_vaapi"}, quality("-qp", "23")...)
+		return input, append(h.chain(chain, interlaced, o.burn, before), args...)
 	case "qsv":
 		input = []string{"-init_hw_device", "vaapi=va:" + h.device, "-init_hw_device", "qsv=qs@va", "-filter_hw_device", "qs"}
 		chain := "format=nv12|qsv,hwupload=extra_hw_frames=64,"
 		vpp := "vpp_qsv=" + width + ":format=nv12"
-		if burn < 0 {
+		if stays {
 			input = append(input, "-hwaccel", "qsv", "-hwaccel_output_format", "qsv")
 			if interlaced {
 				vpp += ":deinterlace=2"
 			}
 		}
-		args = []string{"-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-look_ahead", "0"}
-		return input, append(h.chain(chain+vpp, interlaced, burn), args...)
+		args = []string{"-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0"}
+		args = append(args, quality("-global_quality", "23")...)
+		return input, append(h.chain(chain+vpp, interlaced, o.burn, before), args...)
 	default: // nvenc
 		chain := "format=nv12|cuda,hwupload_cuda,"
-		if burn < 0 {
+		if stays {
 			input = []string{"-hwaccel", "cuda", "-hwaccel_output_format", "cuda"}
 			if interlaced {
 				chain += "yadif_cuda,"
 			}
 		}
 		chain += "scale_cuda=" + width + ":format=nv12"
-		args = []string{"-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"}
-		return input, append(h.chain(chain, interlaced, burn), args...)
+		args = []string{"-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr"}
+		args = append(args, quality("-cq", "23", "-b:v", "0")...)
+		return input, append(h.chain(chain, interlaced, o.burn, before), args...)
 	}
 }
 
-// chain wraps the card's filters: with burned-in subtitles, the overlay
-// (and deinterlacing) come first, on the processor.
-func (h *hwAccel) chain(onCard string, interlaced bool, burn int) []string {
-	if burn < 0 {
+// chain wraps the card's filters: with burned-in subtitles or HDR, what the
+// processor does (the overlay, before, and deinterlacing) comes first.
+func (h *hwAccel) chain(onCard string, interlaced bool, burn int, before string) []string {
+	if burn < 0 && before == "" {
 		return []string{"-map", "0:v:0", "-vf", onCard}
 	}
-	before := ""
+	fields := ""
 	if interlaced {
-		before = "bwdif=mode=send_frame,"
+		fields = "bwdif=mode=send_frame,"
 	}
+	if burn < 0 {
+		return []string{"-map", "0:v:0", "-vf", fields + before + onCard}
+	}
+	onCard = before + onCard
 	return []string{"-filter_complex",
-		fmt.Sprintf("[0:v:0]%snull[base];[base][0:s:%d]overlay=eof_action=pass,%s[v]", before, burn, onCard), "-map", "[v]"}
+		fmt.Sprintf("[0:v:0]%snull[base];[base][0:s:%d]overlay=eof_action=pass,%s[v]", fields, burn, onCard), "-map", "[v]"}
 }
 
 // detectHW sets up the graphics card the settings ask for: "auto" tries
@@ -219,7 +281,7 @@ func detectHW(ffmpeg, choice string, log func(string, ...any)) *hwAccel {
 
 // test converts a second of a test picture the way films will be.
 func (h *hwAccel) test(ffmpeg string) (string, error) {
-	input, video := h.video(false, -1)
+	input, video := h.video(false, convertOptions{burn: -1}, "")
 	args := append([]string{"-v", "error"}, input...)
 	args = append(args, "-f", "lavfi", "-i", "testsrc2=d=1:s=640x360:r=25,format=yuv420p")
 	args = append(args, video...)

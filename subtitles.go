@@ -6,18 +6,21 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// Subtitles of a video: the tracks inside the file and the .srt files next
-// to it. Text tracks are given to players as WebVTT; the tracks inside the
+// Subtitles of a video: the tracks inside the file and the text files next
+// to it (.srt, .ass, .ssa, .vtt). Text tracks are given to players as WebVTT; the tracks inside the
 // file are taken out by ffmpeg once — all of them in one reading of the
 // file — and kept in the cache. Picture tracks (Blu-ray PGS, DVD) cannot be
 // shown by browsers or Apple's players over the video: they are burned into
@@ -30,7 +33,7 @@ var imageSubtitles = map[string]string{
 
 // subtitleTrack is a subtitle track as the web player lists it.
 type subtitleTrack struct {
-	Key     string `json:"key"` // "e3": stream 3 of the file; "x0": the first .srt next to it
+	Key     string `json:"key"` // "e3": stream 3 of the file; "x0": the first subtitle file next to it
 	Label   string `json:"label"`
 	Lang    string `json:"lang,omitempty"`
 	Image   bool   `json:"image,omitempty"` // pictures: only burned into a converted stream
@@ -60,7 +63,7 @@ func languageName(code string) string {
 }
 
 // subtitleTracks lists the subtitles a player can offer: text tracks of the
-// file, picture tracks of the file, and .srt files next to it.
+// file, picture tracks of the file, and subtitle files next to it.
 func (s *Server) subtitleTracks(it *CatItem) []subtitleTrack {
 	var out []subtitleTrack
 	ordinal := 0
@@ -95,12 +98,23 @@ func (s *Server) subtitleTracks(it *CatItem) []subtitleTrack {
 			lang = parts[len(parts)-1]
 			label = languageName(lang) + " (file)"
 		}
+		if subtitleOrder(path) > 1 { // often the same text as an .srt beside it
+			label += " " + strings.ToUpper(strings.TrimPrefix(filepath.Ext(path), "."))
+		}
 		out = append(out, subtitleTrack{Key: fmt.Sprintf("x%d", i), Label: label, Lang: lang, Ordinal: -1, stream: -1})
 	}
 	return out
 }
 
-// subtitleSRT is the text of a text track as SRT: an .srt next to the file,
+// subtitleOrder is the place of a subtitle file among those of a video, by
+// its format; 0 for what is not text or not known. The .srt files come
+// first: apps refer to the files by number, and only those were listed
+// before.
+func subtitleOrder(path string) int {
+	return map[string]int{".srt": 1, ".ass": 2, ".ssa": 3, ".vtt": 4}[strings.ToLower(filepath.Ext(path))]
+}
+
+// subtitleSRT is the text of a text track as SRT: a file next to the video,
 // or a track of the file taken out by ffmpeg.
 func (s *Server) subtitleSRT(it *CatItem, key string) (string, error) {
 	switch {
@@ -109,7 +123,17 @@ func (s *Server) subtitleSRT(it *CatItem, key string) (string, error) {
 		if n < 0 || n >= len(it.Subs) {
 			return "", errNotFound
 		}
-		return subtitleText(it.Subs[n])
+		text, err := subtitleText(it.Subs[n])
+		if err != nil {
+			return "", err
+		}
+		switch subtitleOrder(it.Subs[n]) {
+		case 2, 3:
+			text = assToSRT(text)
+		case 4:
+			text = vttToSRT(text)
+		}
+		return text, nil
 	case strings.HasPrefix(key, "e"):
 		stream, err := strconv.Atoi(key[1:])
 		if err != nil {
@@ -204,6 +228,150 @@ func (s *Server) serveSubtitle(w http.ResponseWriter, r *http.Request, it *CatIt
 	}
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	io.WriteString(w, srtToVTT(text, offset))
+}
+
+var (
+	reASSTags = regexp.MustCompile(`\{[^}]*\}`)
+	reDrawing = regexp.MustCompile(`\\p(\d+)`)
+	reASSTime = regexp.MustCompile(`^(\d+):(\d+):(\d+)[.:](\d{1,3})$`)
+	reVTTTime = regexp.MustCompile(`^(?:(\d+):)?(\d{1,2}):(\d{2})\.(\d{3})\s+-->\s+(?:(\d+):)?(\d{1,2}):(\d{2})\.(\d{3})`)
+	reVTTTags = regexp.MustCompile(`</?(?:c|v|lang|ruby|rt)(?:[ .][^>]*)?>|<\d[\d:.]*>`)
+)
+
+// cue is a subtitle: when it shows (in ms) and its text.
+type cue struct {
+	from, to int
+	text     string
+}
+
+func cuesToSRT(cues []cue) string {
+	stamp := func(ms int) string {
+		return fmt.Sprintf("%02d:%02d:%02d,%03d", ms/3600000, ms/60000%60, ms/1000%60, ms%1000)
+	}
+	var b strings.Builder
+	for i, c := range cues {
+		fmt.Fprintf(&b, "%d\n%s --> %s\n%s\n\n", i+1, stamp(c.from), stamp(c.to), c.text)
+	}
+	return b.String()
+}
+
+// assToSRT takes the lines out of an .ass or .ssa file. Places, fonts and
+// colours are lost; drawings (signs made of vector pictures) are left out.
+func assToSRT(text string) string {
+	start, end, body := 1, 2, 9 // where the fields are, unless the file says otherwise
+	fields := 10
+	events := false
+	var cues []cue
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			events = strings.EqualFold(line, "[Events]")
+			continue
+		}
+		kind, rest, _ := strings.Cut(line, ":")
+		if !events {
+			continue
+		}
+		if strings.EqualFold(kind, "Format") {
+			names := strings.Split(rest, ",")
+			fields = len(names)
+			for i, name := range names {
+				switch strings.ToLower(strings.TrimSpace(name)) {
+				case "start":
+					start = i
+				case "end":
+					end = i
+				case "text":
+					body = i
+				}
+			}
+			continue
+		}
+		if !strings.EqualFold(kind, "Dialogue") {
+			continue
+		}
+		parts := strings.SplitN(rest, ",", fields) // the text is last, and may hold commas
+		if len(parts) <= max(start, end, body) {
+			continue
+		}
+		from, ok1 := assTime(parts[start])
+		to, ok2 := assTime(parts[end])
+		said := assLine(parts[body])
+		if ok1 && ok2 && to > from && said != "" {
+			cues = append(cues, cue{from, to, said})
+		}
+	}
+	sort.SliceStable(cues, func(a, b int) bool { return cues[a].from < cues[b].from })
+	// A line with a shadow or an outline of its own is written several times.
+	shown := cues[:0]
+	for _, c := range cues {
+		if n := len(shown); n == 0 || shown[n-1] != c {
+			shown = append(shown, c)
+		}
+	}
+	return cuesToSRT(shown)
+}
+
+func assTime(s string) (ms int, ok bool) {
+	m := reASSTime.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return 0, false
+	}
+	part := atoi((m[4] + "00")[:3])
+	return (atoi(m[1])*3600+atoi(m[2])*60+atoi(m[3]))*1000 + part, true
+}
+
+// assLine is what a line says, without the codes in braces.
+func assLine(s string) string {
+	var b strings.Builder
+	drawing := false
+	rest := s
+	for rest != "" {
+		at := reASSTags.FindStringIndex(rest)
+		said := rest
+		if at != nil {
+			said = rest[:at[0]]
+		}
+		if !drawing {
+			b.WriteString(said)
+		}
+		if at == nil {
+			break
+		}
+		for _, m := range reDrawing.FindAllStringSubmatch(rest[at[0]:at[1]], -1) {
+			drawing = m[1] != "0"
+		}
+		rest = rest[at[1]:]
+	}
+	said := strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ").Replace(b.String())
+	var lines []string
+	for _, line := range strings.Split(said, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line) // an empty line would end the subtitle
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// vttToSRT takes the subtitles out of a .vtt file.
+func vttToSRT(text string) string {
+	var cues []cue
+	ms := func(h, m, s, f string) int { return (atoi(h)*3600+atoi(m)*60+atoi(s))*1000 + atoi(f) }
+	for _, block := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n\n") {
+		lines := strings.Split(strings.Trim(block, "\n"), "\n")
+		for i, line := range lines { // the name of the subtitle may come before its times
+			m := reVTTTime.FindStringSubmatch(strings.TrimSpace(line))
+			if m == nil {
+				continue
+			}
+			said := strings.TrimSpace(html.UnescapeString(reVTTTags.ReplaceAllString(strings.Join(lines[i+1:], "\n"), "")))
+			if said != "" {
+				cues = append(cues, cue{ms(m[1], m[2], m[3], m[4]), ms(m[5], m[6], m[7], m[8]), said})
+			}
+			break
+		}
+	}
+	return cuesToSRT(cues)
 }
 
 // srtToVTT turns SRT into WebVTT, shifting the times.

@@ -27,8 +27,12 @@ func NewTMDB(key, lang, apiURL, imageURL string) *TMDB {
 	if imageURL == "" {
 		imageURL = defaultTMDBImageURL
 	}
+	// The address without a size ("https://image.tmdb.org/t/p") serves nothing.
+	if imageURL = strings.TrimRight(imageURL, "/"); strings.HasSuffix(imageURL, "/t/p") {
+		imageURL += "/original"
+	}
 	return &TMDB{key: key, lang: lang,
-		apiURL: strings.TrimRight(apiURL, "/"), imageURL: strings.TrimRight(imageURL, "/")}
+		apiURL: strings.TrimRight(apiURL, "/"), imageURL: imageURL}
 }
 
 func (c *TMDB) Key() string  { return "tmdb" }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -526,8 +527,7 @@ func (a *App) lookupRef(ref Ref, guessKind string) (*Match, error) {
 func (a *App) reconcileKind(u *Unit, m *Match) error {
 	switch {
 	case m.Show != nil && u.Kind == kindMovie:
-		f := u.Files[0]
-		a.ui.Printf("\"%s\" is a series, and %s has no episode number.\n", m.Show.Title, filepath.Base(f.Path))
+		a.ui.Printf("\"%s\" is a series, and %s has no episode number.\n", m.Show.Title, filepath.Base(u.Files[0].Path))
 		season, whole, err := a.askNumber("Season (Enter if the file is the whole series, to keep it as a movie): ", true)
 		if err != nil {
 			return err
@@ -540,16 +540,37 @@ func (a *App) reconcileKind(u *Unit, m *Match) error {
 		if err != nil {
 			return err
 		}
-		f.Guess.IsSeries, f.Guess.Season, f.Guess.Episodes = true, season, []int{episode}
-		u.Kind = kindTV
+		u.asEpisode(season, episode)
 	case m.Movie != nil && u.Kind == kindTV:
-		if len(u.Files) > 1 {
+		if !u.asMovie() {
 			return fmt.Errorf("\"%s\" is a movie, but the group has %d files", m.Movie.Title, len(u.Files))
 		}
-		u.Files[0].Guess.IsSeries = false
-		u.Kind = kindMovie
 	}
 	return nil
+}
+
+// asEpisode makes a movie file, with its versions, the episode it was said
+// to be.
+func (u *Unit) asEpisode(season, episode int) {
+	for _, f := range u.Files {
+		f.Guess.IsSeries, f.Guess.Season, f.Guess.Episodes = true, season, []int{episode}
+	}
+	u.Kind = kindTV
+}
+
+// asMovie makes a movie of what looked like an episode; of several, only if
+// they are versions of one.
+func (u *Unit) asMovie() bool {
+	for _, f := range u.Files[1:] {
+		if g, first := f.Guess, u.Files[0].Guess; g.Season != first.Season || !slices.Equal(g.Episodes, first.Episodes) {
+			return false
+		}
+	}
+	for _, f := range u.Files {
+		f.Guess.IsSeries = false
+	}
+	u.Kind = kindMovie
+	return true
 }
 
 // askNumber reads a number; with allowEmpty an empty line is an answer too.

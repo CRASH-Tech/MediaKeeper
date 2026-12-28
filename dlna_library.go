@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,6 +93,15 @@ func (n *nfoInfo) collection() string {
 	return strings.TrimSpace(firstNonEmpty(strings.TrimSpace(n.Set.Name), n.Set.Text))
 }
 
+// date is when a film came out or an episode was aired. Other programs write
+// both elements into one file.
+func (n *nfoInfo) date() string {
+	if n.XMLName.Local == "episodedetails" {
+		return strings.TrimSpace(firstNonEmpty(n.Aired, n.Premiered))
+	}
+	return strings.TrimSpace(firstNonEmpty(n.Premiered, n.Aired))
+}
+
 func (n *nfoInfo) cast() []Person {
 	var out []Person
 	for _, a := range n.Actors {
@@ -102,18 +112,58 @@ func (n *nfoInfo) cast() []Person {
 	return out
 }
 
+// nfoKept are the .nfo files parsed before: every scan of the library looks
+// at each of them, for the web interface and for DLNA, and few ever change.
+var nfoKept struct {
+	sync.Mutex
+	files map[string]parsedNFO
+}
+
+type parsedNFO struct {
+	size int64
+	mod  time.Time
+	info *nfoInfo // nil: not a description
+}
+
+// nfoSettled: a file changed this recently may change again without its time
+// showing it (some file systems count in steps of two seconds), so what it
+// says is not kept yet.
+const nfoSettled = 3 * time.Second
+
 // readNFO parses the first document of an .nfo file (an episode file may
-// hold several); nil if there is none.
+// hold several); nil if there is none. The answer is shared: it must not be
+// changed.
 func readNFO(path string) *nfoInfo {
+	st, err := os.Stat(path)
+	if err != nil {
+		nfoKept.Lock()
+		delete(nfoKept.files, path)
+		nfoKept.Unlock()
+		return nil
+	}
+	nfoKept.Lock()
+	kept, ok := nfoKept.files[path]
+	nfoKept.Unlock()
+	if ok && kept.size == st.Size() && kept.mod.Equal(st.ModTime()) {
+		return kept.info
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	var info nfoInfo
-	if xml.NewDecoder(bytes.NewReader(data)).Decode(&info) != nil {
-		return nil
+	info := &nfoInfo{}
+	if xml.NewDecoder(bytes.NewReader(data)).Decode(info) != nil {
+		info = nil
 	}
-	return &info
+	if time.Since(st.ModTime()) > nfoSettled {
+		nfoKept.Lock()
+		if nfoKept.files == nil {
+			nfoKept.files = map[string]parsedNFO{}
+		}
+		nfoKept.files[path] = parsedNFO{st.Size(), st.ModTime(), info}
+		nfoKept.Unlock()
+	}
+	return info
 }
 
 // withLocal puts the Russian title next to the main one:
@@ -145,7 +195,7 @@ func nodeID(prefix, rel string) string {
 // Titles, plots and artwork come from the .nfo and image files next to the
 // videos; a video without them is shown under the name guessed from its
 // file name.
-func buildLibrary(roots []Root) (*dlnaLibrary, error) {
+func buildLibrary(roots []Root, scan func(Root) ([]*MediaFile, error)) *dlnaLibrary {
 	lib := &dlnaLibrary{nodes: map[string]*dlnaNode{}}
 	add := func(parent *dlnaNode, n *dlnaNode) *dlnaNode {
 		if have := lib.nodes[n.ID]; have != nil {
@@ -170,9 +220,9 @@ func buildLibrary(roots []Root) (*dlnaLibrary, error) {
 	names := map[string]int{} // folder names already used under Folders
 	for i, r := range roots {
 		root, key := r.Path, rootKey(roots, i)
-		files, err := scanRoot(r)
+		files, err := scan(r)
 		if err != nil {
-			return nil, err
+			continue // a disk gone: the other folders still show
 		}
 		diskFolder := folders
 		if len(roots) > 1 { // the files of each library folder under its name
@@ -202,7 +252,7 @@ func buildLibrary(roots []Root) (*dlnaLibrary, error) {
 			if info != nil {
 				isEpisode = info.XMLName.Local == "episodedetails"
 				video.Plot, video.Genres, video.Runtime = info.Plot, info.Genres, info.Runtime
-				video.Date = info.Premiered + info.Aired
+				video.Date = info.date()
 			}
 
 			// Folders: the file under its real name, in its real place.
@@ -318,8 +368,31 @@ func buildLibrary(roots []Root) (*dlnaLibrary, error) {
 			})
 		}
 	}
+	tellApart(movies.Children)
+	for _, show := range series.Children {
+		for _, season := range show.Children {
+			tellApart(season.Children)
+		}
+	}
 	lib.signature = sig.String()
-	return lib, nil
+	return lib
+}
+
+// tellApart adds what is known of the version to titles that are the same: a
+// television lists every file, and nothing else tells them apart.
+func tellApart(list []*dlnaNode) {
+	count := map[string]int{}
+	for _, n := range list {
+		count[n.Title]++
+	}
+	for _, n := range list {
+		if count[n.Title] < 2 || !n.IsItem() {
+			continue
+		}
+		stem := stemOf(n.Path)
+		label, _ := givenLabel(stem, filepath.Base(filepath.Dir(n.Path)))
+		n.Title += " [" + firstNonEmpty(label, releaseLabel(stem), bytesText(n.Size)) + "]"
+	}
 }
 
 // items returns every video below the node, in display order.

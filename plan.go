@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ func (it *Item) addImage(url, dst string) {
 type Plan struct {
 	Items []*Item
 	taken map[string]string // destination -> source
+	stems map[string]string // name without extension, in lower case -> source (versionStems)
 }
 
 var reBadChars = regexp.MustCompile(`[*?"<>|]`)
@@ -70,7 +72,7 @@ func (p *Plan) add(it *Item) {
 	if p.taken == nil {
 		p.taken = map[string]string{}
 	}
-	if it.Move.Src != "" && !it.IsDir {
+	if it.Move.Src != "" && !it.IsDir && it.Conflict == "" {
 		if other, ok := p.taken[it.Move.Dst]; ok {
 			it.Conflict = "the same name is already taken by " + filepath.Base(other)
 		} else {
@@ -118,7 +120,7 @@ func (a *App) library(files []*MediaFile) (base, own string) {
 	if dir != a.root && reSeasonDir.MatchString(filepath.Base(dir)) {
 		dir = filepath.Dir(dir)
 	}
-	if dir == a.root {
+	if dir == a.root || isKindFolder(dir) {
 		return dir, ""
 	}
 	// A folder holding nothing but this title is the title's own folder.
@@ -128,6 +130,27 @@ func (a *App) library(files []*MediaFile) (base, own string) {
 		}
 	}
 	return filepath.Dir(dir), dir
+}
+
+// isKindFolder tells a "Movies" or "Shows" folder: it is no title's own, even
+// with a single title in it.
+func isKindFolder(dir string) bool {
+	name := filepath.Base(dir)
+	return strings.EqualFold(name, moviesFolder) || strings.EqualFold(name, showsFolder)
+}
+
+// titleFolder is the folder for a title called name, and the one it has now
+// if that holds nothing else. A file lying in the folder of its title next
+// to others — another version, a new episode — belongs right there.
+func (a *App) titleFolder(files []*MediaFile, category, name string) (dir, own string) {
+	base, own := a.library(files)
+	if !a.outSet && own == "" && base != a.root {
+		current, parent := filepath.Base(base), filepath.Dir(base)
+		if strings.EqualFold(current, name) || reNamedYear.MatchString(current) && (parent == a.root || isKindFolder(parent)) {
+			base = parent
+		}
+	}
+	return filepath.Join(a.category(base, category), name), own
 }
 
 // category returns the "Movies" or "Shows" folder for a title found in
@@ -191,26 +214,30 @@ func within(dir, path string) bool {
 }
 
 // AddMovie plans "Movies/Title (Year)/Title (Year).ext" with its .nfo and
-// artwork.
-func (a *App) AddMovie(p *Plan, orig *MediaFile, m *Movie) {
+// artwork. Several files are versions of the movie, named after what tells
+// them apart: "Title (Year) - 2160p.ext".
+func (a *App) AddMovie(p *Plan, origs []*MediaFile, m *Movie) {
 	name := withYear(m.Title, m.Year)
-	base, own := a.library([]*MediaFile{orig})
-	dir := filepath.Join(a.category(base, moviesFolder), name)
-	f := p.relocate(own, dir, []*MediaFile{orig})[0]
-	it := &Item{
-		From:     orig.Path,
-		Move:     Move{f.Path, filepath.Join(dir, name+strings.ToLower(filepath.Ext(f.Path)))},
-		Sidecars: sidecarMoves(f, dir, name),
-		Docs:     []Doc{{filepath.Join(dir, name+".nfo"), MovieNFO(m)}},
-		Tags: &TagInfo{Title: m.Title, Date: m.Released, Description: m.Overview,
-			Genres: m.Genres, IMDb: m.IDs["imdb"], TMDB: m.IDs["tmdb"]},
+	dir, own := a.titleFolder(origs, moviesFolder, name)
+	files := p.relocate(own, dir, origs)
+	stems, conflicts := p.versionStems(origs, dir, name)
+	for i, f := range files {
+		it := &Item{
+			From:     origs[i].Path,
+			Move:     Move{f.Path, filepath.Join(dir, stems[i]+strings.ToLower(filepath.Ext(f.Path)))},
+			Conflict: conflicts[i],
+			Sidecars: sidecarMoves(f, dir, stems[i]),
+			Docs:     []Doc{{filepath.Join(dir, stems[i]+".nfo"), MovieNFO(m)}},
+			Tags: &TagInfo{Title: m.Title, Date: m.Released, Description: m.Overview,
+				Genres: m.Genres, IMDb: m.IDs["imdb"], TMDB: m.IDs["tmdb"]},
+		}
+		if it.Tags.Date == "" && m.Year > 0 {
+			it.Tags.Date = itoa(m.Year)
+		}
+		it.addImage(m.Poster, filepath.Join(dir, "poster.jpg"))
+		it.addImage(m.Backdrop, filepath.Join(dir, "backdrop.jpg"))
+		p.add(it)
 	}
-	if it.Tags.Date == "" && m.Year > 0 {
-		it.Tags.Date = itoa(m.Year)
-	}
-	it.addImage(m.Poster, filepath.Join(dir, "poster.jpg"))
-	it.addImage(m.Backdrop, filepath.Join(dir, "backdrop.jpg"))
-	p.add(it)
 }
 
 // AddShow plans "Shows/Show (Year)/Season NN/Show SNNENN - Title.ext" for
@@ -231,7 +258,18 @@ func (a *App) AddShow(p *Plan, u *Unit, s *Show) error {
 	root.addImage(s.Backdrop, filepath.Join(showDir, "backdrop.jpg"))
 	p.add(root)
 
+	for _, f := range u.Files {
+		if len(f.Guess.Episodes) == 0 {
+			return fmt.Errorf("%s: the number of the episode is not known", filepath.Base(f.Path))
+		}
+	}
 	seasons := map[int]*Season{}
+	type episode struct {
+		eps              []*Episode
+		title, dir, stem string
+	}
+	episodes := make([]episode, len(files))
+	sameName := map[string][]int{} // the versions of an episode
 	for i, f := range files {
 		g := f.Guess
 		season, known := seasons[g.Season]
@@ -268,33 +306,54 @@ func (a *App) AddShow(p *Plan, u *Unit, s *Show) error {
 		if title != "" {
 			stem += " - " + sanitize(title)
 		}
-		dir := filepath.Join(showDir, fmt.Sprintf("Season %02d", g.Season))
+		episodes[i] = episode{eps, title, filepath.Join(showDir, fmt.Sprintf("Season %02d", g.Season)), stem}
+		sameName[stem] = append(sameName[stem], i)
+	}
 
-		it := &Item{
-			From:     u.Files[i].Path,
-			Move:     Move{f.Path, filepath.Join(dir, stem+strings.ToLower(filepath.Ext(f.Path)))},
-			Sidecars: sidecarMoves(f, dir, stem),
-			Docs:     []Doc{{filepath.Join(dir, stem+".nfo"), EpisodeNFO(s, g.Season, g.Episodes, eps)}},
-			Tags: &TagInfo{Title: title, Genres: s.Genres, IMDb: s.IDs["imdb"], TMDB: s.IDs["tmdb"],
-				Show: s.Title, Season: g.Season, Episode: g.Episodes[0]},
+	items := make([]*Item, len(files))
+	for name, versions := range sameName {
+		var origs []*MediaFile
+		for _, i := range versions {
+			origs = append(origs, u.Files[i])
 		}
-		if it.Tags.Title == "" {
-			it.Tags.Title = stem
+		stems, conflicts := p.versionStems(origs, episodes[versions[0]].dir, name)
+		for n, i := range versions {
+			items[i] = a.episodeItem(s, u.Files[i], files[i], episodes[i].eps, episodes[i].title, episodes[i].dir, stems[n])
+			items[i].Conflict = conflicts[n]
 		}
-		if e := eps[0]; e != nil {
-			it.Tags.Date, it.Tags.Description = e.Aired, e.Overview
-			it.addImage(e.Thumb, filepath.Join(dir, stem+"-thumb.jpg"))
-		}
+	}
+	for _, it := range items {
 		p.add(it)
 	}
 	return nil
 }
 
+// episodeItem is what is to be done for one file of a series: orig as it lies
+// now, f where it is when its turn comes.
+func (a *App) episodeItem(s *Show, orig, f *MediaFile, eps []*Episode, title, dir, stem string) *Item {
+	g := f.Guess
+	it := &Item{
+		From:     orig.Path,
+		Move:     Move{f.Path, filepath.Join(dir, stem+strings.ToLower(filepath.Ext(f.Path)))},
+		Sidecars: sidecarMoves(f, dir, stem),
+		Docs:     []Doc{{filepath.Join(dir, stem+".nfo"), EpisodeNFO(s, g.Season, g.Episodes, eps)}},
+		Tags: &TagInfo{Title: title, Genres: s.Genres, IMDb: s.IDs["imdb"], TMDB: s.IDs["tmdb"],
+			Show: s.Title, Season: g.Season, Episode: g.Episodes[0]},
+	}
+	if it.Tags.Title == "" {
+		it.Tags.Title = stem
+	}
+	if e := eps[0]; e != nil {
+		it.Tags.Date, it.Tags.Description = e.Aired, e.Overview
+		it.addImage(e.Thumb, filepath.Join(dir, stem+"-thumb.jpg"))
+	}
+	return it
+}
+
 // showPlace is the folder a series is filed in, and the folder it has now
 // if that one holds nothing else.
 func (a *App) showPlace(files []*MediaFile, s *Show) (dir, own string) {
-	base, own := a.library(files)
-	return filepath.Join(a.category(base, showsFolder), withYear(s.Title, s.Year)), own
+	return a.titleFolder(files, showsFolder, withYear(s.Title, s.Year))
 }
 
 // season returns nil without an error when the source simply has no such
@@ -453,11 +512,16 @@ func moveFile(j *Journal, m Move) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(m.Dst); err == nil {
-		return fmt.Errorf("already exists: %s", m.Dst)
+	if st, err := os.Lstat(m.Dst); err == nil {
+		// Where "Iron man" and "Iron Man" are one name, the file itself is
+		// found there.
+		src, serr := os.Lstat(m.Src)
+		if serr != nil || !strings.EqualFold(m.Src, m.Dst) || !os.SameFile(src, st) {
+			return fmt.Errorf("already exists: %s", m.Dst)
+		}
 	}
 	err = os.Rename(m.Src, m.Dst)
-	if errors.Is(err, syscall.EXDEV) {
+	if otherDisk(err) {
 		err = copyAcross(m)
 	}
 	if err == nil && j != nil {
@@ -466,14 +530,24 @@ func moveFile(j *Journal, m Move) error {
 	return err
 }
 
-// copyAcross moves a file to another file system.
+// otherDisk tells whether a rename failed because the places are on
+// different file systems.
+func otherDisk(err error) bool {
+	const notSameDevice = syscall.Errno(17) // ERROR_NOT_SAME_DEVICE of Windows
+	return errors.Is(err, syscall.EXDEV) || runtime.GOOS == "windows" && errors.Is(err, notSameDevice)
+}
+
+// copyAcross moves a file to another file system. It is copied under a
+// hidden name first: the library must not show half a film, nor a crash
+// leave one.
 func copyAcross(m Move) error {
 	in, err := os.Open(m.Src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(m.Dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	tmp := filepath.Join(filepath.Dir(m.Dst), ".mk-part-"+filepath.Base(m.Dst))
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
@@ -481,8 +555,15 @@ func copyAcross(m Move) error {
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		if _, taken := os.Lstat(m.Dst); taken == nil {
+			err = fmt.Errorf("already exists: %s", m.Dst)
+		} else {
+			err = os.Rename(tmp, m.Dst)
+		}
+	}
 	if err != nil {
-		os.Remove(m.Dst)
+		os.Remove(tmp)
 		return err
 	}
 	return os.Remove(m.Src)

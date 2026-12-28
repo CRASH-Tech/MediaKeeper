@@ -156,9 +156,18 @@ func tagFFmpeg(tool, path string, t *TagInfo) error {
 		add("episode_sort", itoa(t.Episode))
 	}
 	args = append(args, tmp)
+	before, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
 	if err := runTool(tool, args...); err != nil {
 		os.Remove(tmp)
 		return err
+	}
+	// Renamed meanwhile, the file must not come back under its old name.
+	if now, err := os.Stat(path); err != nil || !os.SameFile(before, now) {
+		os.Remove(tmp)
+		return errors.New("the file was moved while its tags were being written")
 	}
 	return os.Rename(tmp, path)
 }

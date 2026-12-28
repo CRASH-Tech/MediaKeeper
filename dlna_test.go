@@ -305,9 +305,9 @@ func TestDLNARescan(t *testing.T) {
 	s, srv, root := dlnaFixture(t)
 	_, before := soapCall(t, srv, "cd", "GetSystemUpdateID")
 	os.WriteFile(filepath.Join(root, "Another Movie (2020).mp4"), []byte("new"), 0o644)
-	s.mu.Lock()
-	s.scanned = s.scanned.Add(-2 * dlnaRescanAfter) // as if time has passed
-	s.mu.Unlock()
+	s.scan.mu.Lock()
+	s.scan.at = s.scan.at.Add(-2 * dlnaRescanAfter) // as if time has passed
+	s.scan.mu.Unlock()
 	if got := titles(browse(t, srv, "Browse", dlnaMoviesID, "BrowseDirectChildren")); !strings.HasPrefix(got, "Another Movie (2020) | ") {
 		t.Errorf("movies after adding a file: %s", got)
 	}

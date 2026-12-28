@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"html"
 	"io/fs"
 	"os"
@@ -36,11 +37,23 @@ type Unit struct {
 	Alt   []string // other names it goes by: the tracker's name of the download it came in
 }
 
-func Scan(root string) ([]*MediaFile, error) {
+// Scan finds the videos below root. A folder inside that cannot be read (the
+// lost+found of a disk, somebody's private one) is passed over; only root
+// itself has to be readable.
+func Scan(root string) ([]*MediaFile, error) { return scanNoting(root, nil) }
+
+// scanNoting is Scan that tells which folders it could not read.
+func scanNoting(root string, unreadable func(path string, err error)) ([]*MediaFile, error) {
 	var files []*MediaFile
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if path == root {
+				return err
+			}
+			if unreadable != nil {
+				unreadable(path, err)
+			}
+			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".") && path != root {
 			if d.IsDir() {
@@ -80,15 +93,27 @@ func sidecars(video string) []string {
 	return out
 }
 
-// Group turns files into units: every movie is its own unit, episodes are
-// collected by the guessed series title.
+// Group turns files into units: a movie with its versions lying next to it is
+// one, episodes are collected by the guessed series title.
 func Group(files []*MediaFile) []*Unit {
 	var units []*Unit
-	series := map[string]*Unit{}
+	series, movies := map[string]*Unit{}, map[string]*Unit{}
 	for _, f := range files {
 		g := f.Guess
 		if !g.IsSeries {
-			units = append(units, &Unit{Kind: kindMovie, Title: g.Title, Year: g.Year, Files: []*MediaFile{f}})
+			// Only files of one folder: titles elsewhere stay where they are.
+			stem := stemOf(f.Path)
+			key := fmt.Sprintf("%s\x00%s\x00%d", filepath.Dir(f.Path), norm(g.Title), g.Year)
+			alone := norm(g.Title) == "" || partOf(stem) != "" || reNoVersion.MatchString(afterTitle(stem))
+			if u := movies[key]; u != nil && !alone {
+				u.Files = append(u.Files, f)
+				continue
+			}
+			u := &Unit{Kind: kindMovie, Title: g.Title, Year: g.Year, Files: []*MediaFile{f}}
+			if !alone {
+				movies[key] = u
+			}
+			units = append(units, u)
 			continue
 		}
 		key := norm(g.Title)

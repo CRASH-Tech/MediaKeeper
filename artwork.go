@@ -132,6 +132,7 @@ func (s *Server) fetchArtwork(hub *Hub, id string, replace bool, res *artwork) e
 	}
 	defer res.done()
 	if it := cat.items[id]; it != nil && it.Kind == kindMovie {
+		it = it.main()
 		nfo := nfoPathFor(it, it.Root)
 		entry, ok := entryOf(nfo, kindMovie)
 		if !ok {

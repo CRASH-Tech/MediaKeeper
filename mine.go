@@ -181,6 +181,9 @@ func (s *Server) historyJSON(cat *Catalog, e HistoryEntry) map[string]any {
 		"watched": e.Watched, "position": e.Position, "duration": e.Duration, "finished": e.Finished,
 	}
 	it := cat.items[e.ItemID]
+	if it != nil {
+		it = it.main()
+	}
 	switch {
 	case it != nil && it.Kind == kindMovie:
 		m["itemId"], m["link"] = it.ID, "#movie/"+it.ID

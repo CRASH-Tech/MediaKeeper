@@ -66,10 +66,11 @@ func TestFixTitle(t *testing.T) {
 	if !exists(filepath.Join(s.firstRoot(), moviesFolder, "Мятеж (2025)", "Мятеж (2025).avi")) {
 		t.Errorf("the loose file was not filed:\n  %s", strings.Join(tree(t, s.firstRoot()), "\n  "))
 	}
-	// An identity whose name is taken by another file is refused, and
-	// nothing moves.
+	// A file that is in the library under the new name already is refused,
+	// and nothing moves.
 	taken := filepath.Join(s.firstRoot(), moviesFolder, "Мятеж (2025)", "Мятеж (2025).mkv")
-	os.WriteFile(taken, []byte("another copy"), 0o644)
+	same, _ := os.ReadFile(filepath.Join(dir, "На линии огня (1993).mkv"))
+	os.WriteFile(taken, same, 0o644)
 	defer os.Remove(taken)
 	s.refresh()
 	boss.json("/api/library", &lib)
